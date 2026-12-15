@@ -121,6 +121,25 @@ def test_a_copied_recording_goes_only_while_the_disk_is_short(tmp_path):
     assert (d / "pipeline" / "cloud.pcd").exists() and (d / retention.COPIED_FILE).exists()
 
 
+@pytest.mark.parametrize("state", ["queued", "processing"])
+def test_a_queued_recording_is_never_freed_even_when_copied(tmp_path, state):
+    d = _survey(tmp_path, "s0", age_h=1)
+    _mark_copied(d)
+    (d / "pipeline" / "queue.json").write_text(json.dumps({"state": state}))
+    assert _apply(tmp_path, LOW) == []
+    assert _bag(tmp_path, "s0")
+    # Its results are not pruned by count either.
+    assert _apply(tmp_path, LOW, keep_results=0) == []
+
+
+@pytest.mark.parametrize("body", ["{nope", json.dumps({"state": "processed"}), json.dumps({"state": "failed"})])
+def test_other_or_unreadable_queue_files_do_not_hold(tmp_path, body):
+    d = _survey(tmp_path, "s0", age_h=1)
+    _mark_copied(d)
+    (d / "pipeline" / "queue.json").write_text(body)
+    assert [a["what"] for a in _apply(tmp_path, LOW)] == ["recording"]
+
+
 def test_oldest_copied_first_and_only_as_many_as_needed(tmp_path):
     for i in range(4):
         _mark_copied(_survey(tmp_path, "s{}".format(i), age_h=i, bag_bytes=1000))

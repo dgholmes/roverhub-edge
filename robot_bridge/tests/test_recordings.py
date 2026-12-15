@@ -75,9 +75,11 @@ def test_scan_lists_newest_first_with_sizes_and_flags(tmp_path):
     assert [r["survey_id"] for r in listed] == ["sv-new", "sv-old"]
     first, second = listed
     assert first == {"survey_id": "sv-new", "bytes": size_of(new), "has_bag": False, "has_cameras": False,
-                     "keep": False, "processing": True, "started_at": "2026-11-20T01:00:00+00:00"}
+                     "keep": False, "processing": True, "started_at": "2026-11-20T01:00:00+00:00",
+                     "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
     assert second == {"survey_id": "sv-old", "bytes": size_of(old), "has_bag": True, "has_cameras": True,
-                      "keep": True, "processing": False, "started_at": "2026-11-18T01:00:00+00:00"}
+                      "keep": True, "processing": False, "started_at": "2026-11-18T01:00:00+00:00",
+                      "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
 
 
 def test_scan_marks_a_survey_another_process_is_running(tmp_path):
@@ -103,6 +105,45 @@ def test_scan_caps_at_20(tmp_path):
     listed = recordings.scan(tmp_path, active=None)
     assert len(listed) == MAX_KEPT_RECORDINGS == 20
     assert listed[0]["survey_id"] == "sv-25" and listed[-1]["survey_id"] == "sv-06"
+
+
+def _queue(sdir: Path, state: str, **extra) -> None:
+    (sdir / "pipeline").mkdir(exist_ok=True)
+    (sdir / "pipeline" / "queue.json").write_text(json.dumps({"state": state, **extra}))
+
+
+def test_scan_reports_queue_state(tmp_path):
+    sdir = survey(tmp_path, "sv-1")
+    _queue(sdir, "failed", queued_at="2026-12-16T01:00:00+00:00", map_id="m1", error="x" * 500)
+    (entry,) = recordings.scan(tmp_path, active=None)
+    assert entry["queue_state"] == "failed"
+    assert entry["queued_at"] == "2026-12-16T01:00:00+00:00"
+    assert entry["map_id"] == "m1"
+    assert len(entry["error"]) == 300
+
+
+def test_scan_without_queue_file_says_none(tmp_path):
+    survey(tmp_path, "sv-1")
+    (entry,) = recordings.scan(tmp_path, active=None)
+    assert entry["queue_state"] == "none" and entry["queued_at"] is None
+
+
+def test_scan_of_a_corrupt_queue_file_says_none(tmp_path):
+    sdir = survey(tmp_path, "sv-1")
+    (sdir / "pipeline" / "queue.json").write_text("{nope")
+    assert recordings.scan(tmp_path, active=None)[0]["queue_state"] == "none"
+
+
+@pytest.mark.parametrize("state", ["queued", "processing"])
+def test_queued_recordings_are_never_cut_by_the_limit(tmp_path, state):
+    for day in range(1, 23):
+        sdir = survey(tmp_path, f"sv-{day:02d}", started_at=f"2026-10-{day:02d}T01:00:00+00:00", rebuild=False)
+        if day == 1:
+            _queue(sdir, state, queued_at="2026-12-16T01:00:00+00:00")
+    listed = recordings.scan(tmp_path, active=None, limit=20)
+    ids = [r["survey_id"] for r in listed]
+    assert len(listed) == 20 and "sv-01" in ids
+    assert ids[0] == "sv-22" and "sv-02" not in ids
 
 
 def test_scan_of_a_missing_root_is_empty(tmp_path):

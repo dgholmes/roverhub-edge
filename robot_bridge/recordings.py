@@ -102,6 +102,22 @@ def _when(survey: Path) -> float:
         return 0.0
 
 
+# KeptRecording.error is capped at 300 characters.
+_MAX_ERROR_CHARS = 300
+
+
+def _queue_state(root: Path, survey_id: str) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
+    """(state, queued_at, map_id, error) from the survey's queue file;
+    ("none", None, None, None) when there is none or it cannot be read."""
+    from survey_queue import QueueStore
+
+    entry = QueueStore(root).read(survey_id)
+    if entry is None:
+        return "none", None, None, None
+    error = entry.error[:_MAX_ERROR_CHARS] if isinstance(entry.error, str) else None
+    return entry.state, entry.queued_at, entry.map_id, error
+
+
 def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDINGS) -> List[dict]:
     """The surveys under `root`, newest first, at most `limit`, each as
     KeptRecording's fields. `active`: the survey the controller is starting,
@@ -113,9 +129,15 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
     retention = _retention()
     now = time.time()
     dated = sorted(((_when(p), p.name, p) for p in root.iterdir() if retention.is_survey_dir(p)), reverse=True)
+    # Recordings in the processing queue are always listed (the console must
+    # see what is waiting); the rest fill what is left of `limit`, newest first.
+    held = [d for d in dated if _queue_state(root, d[1])[0] in ("queued", "processing")][:limit]
+    chosen = {d[1] for d in held}
+    rest = [d for d in dated if d[1] not in chosen][:max(0, limit - len(held))]
     out: List[dict] = []
-    for when, name, survey in dated[:limit]:
+    for when, name, survey in sorted(held + rest, reverse=True):
         try:
+            queue_state, queued_at, map_id, error = _queue_state(root, name)
             out.append({
                 "survey_id": name,
                 "bytes": int(retention._size(survey)),
@@ -124,6 +146,10 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
                 "keep": (survey / retention.KEEP_FILE).exists(),
                 "processing": name == active or _running(survey, now),
                 "started_at": _started_at(survey, when),
+                "queue_state": queue_state,
+                "queued_at": queued_at,
+                "map_id": map_id,
+                "error": error,
             })
         except OSError:
             # Gone mid-scan (retention ran): the next scan has the truth.
