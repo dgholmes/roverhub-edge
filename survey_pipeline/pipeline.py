@@ -1139,7 +1139,13 @@ def _tail_seed(survey_dir: Path, inputs: Inputs, window, map_id: str, floor: int
     if t_good is None or t_good > t0_path:
         # No loss before the window (or none at all): the parent's pose at t0 is the seed.
         t_good = t0_path
-    walked = merge_seed.walked_m(recording, t_good, t0, path_t0)
+    # A parent path that stops before t0 -- a rebuild stopped short of a break
+    # in the live path (rebuild.py THE BREAK) ends at its cut, so its track
+    # holds neither the break nor a flag -- is last known at its end: the seed
+    # is taken there, and the walk and the turn from there to t0 are added
+    # (the pose is never read past the track's end as if the robot stood).
+    t_good = min(t_good, float(np.asarray(parent_track, dtype=np.float64)[-1, 0]))
+    walked =merge_seed.walked_m(recording, t_good, t0, path_t0)
     seed, radius = merge_seed.parent_track_seed(
         parent_track, t_good, None, walked, map_id=map_id, floor_index=floor,
         survey_doc=survey_doc, recording=recording, t0_s=t0, path_t0_s=path_t0, poses=poses)

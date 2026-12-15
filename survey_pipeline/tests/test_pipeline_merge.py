@@ -539,3 +539,70 @@ def test_a_flagged_window_says_why_on_the_merge_note():
     assert flagged.error is None and flagged.merge_note == "the legs say the path slipped at 31 s"
     failed = _window_result(plain, (10.0, 60.0), None, "the window's rebuild failed: boom")
     assert failed.error and failed.merge_note is None
+
+
+# --------------------------------------------------------------------------
+# the rebase onto "stop at a broken lidar path" (2026-12-16)
+# --------------------------------------------------------------------------
+
+def _parent_then_window_client(sdir, config_for):
+    with FakeBackend() as backend:
+        parent = run_process(sdir, {"survey_id": "srv-test", "name": "Test office",
+                                    "floor_index": 0, "map_id": MAP_ID},
+                             config_for(backend.url), None)
+        survey_doc = json.loads(backend.maps[MAP_ID]["files"][0]["survey"])
+    assert parent.error is None, parent.error
+    _window_rebuild(sdir)
+    T, raw = _fit_transform(sdir)
+    canvas, floor = _canvas_and_floor(raw, T)
+    params = {"survey_id": "srv-test", "name": "Test office", "floor_index": 0, "map_id": MAP_ID,
+              "merge": True, "window_start_s": WINDOW[0], "window_end_s": WINDOW[1]}
+    return FakeClient(T, canvas, floor, survey_doc=survey_doc), params
+
+
+def test_a_window_whose_own_path_breaks_uploads_nothing_and_says_so(survey_root, config_for,
+                                                                     monkeypatch):
+    sdir = survey_root / "srv-test"
+    client, params = _parent_then_window_client(sdir, config_for)
+    monkeypatch.setattr(pipeline.legs_check, "find_break", lambda *_a, **_k: {
+        "at_s": 52.0, "at": "52 s", "cut_s": 42.0, "speed_mps": 41.0, "of_s": 90.0})
+    result = run_process(sdir, params, config_for("http://127.0.0.1:9"), None, client=client)
+    assert result.error == ("the window 5-end's own path broke 52 s into the window (it left at "
+                            "41 m/s), so nothing was uploaded from it: move its start past that "
+                            "place, or walk the ground there again")
+    assert result.details["break"]["at_s"] == 52.0
+    assert client.merge_posts == []
+    assert "rebuild" not in result.error.split(":")[0]        # never the whole-survey advice
+
+
+def test_a_tail_seed_on_a_parent_cut_short_is_taken_at_the_parents_end(survey_root, config_for,
+                                                                       monkeypatch):
+    """A parent rebuilt only up to a break (its track ends at the cut, with no
+    flag in it) and a window after the break: the seed is the parent's last
+    known pose, and the walk from there to t0 is counted from there."""
+    from survey_pipeline import merge_seed
+
+    sdir = survey_root / "srv-test"
+    client, params = _parent_then_window_client(sdir, config_for)
+    track_csv = sdir / "pipeline" / "track.csv"
+    lines = track_csv.read_text().splitlines()
+    header = [line for line in lines if not line[:1].isdigit() and not line[:1] == "-"]
+    rows = [line for line in lines if line not in header]
+    cut = [row for row in rows if float(row.split(",")[0]) <= 1.0]
+    assert 2 <= len(cut) < len(rows)
+    track_csv.write_text("\n".join(header + cut) + "\n")
+    end = float(cut[-1].split(",")[0])
+    seen = []
+    real = merge_seed.walked_m
+
+    def walked(recording, t_good, t0, path_t0=0.0, **kw):
+        seen.append((t_good, t0, path_t0))
+        return real(recording, t_good, t0, path_t0, **kw)
+
+    monkeypatch.setattr(merge_seed, "walked_m", walked)
+    monkeypatch.setattr(merge_seed, "t_good_s", lambda *_a, **_k: None)   # no flag in a cut path
+    result = run_process(sdir, params, config_for("http://127.0.0.1:9"), None, client=client)
+    assert result.error is None, result.error
+    ((t_good, t0, path_t0),) = seen
+    assert t_good == pytest.approx(end) and t0 - path_t0 > end
+    assert json.loads(client.merge_posts[0]["fields"]["seed"])["source"] == "parent_track"
