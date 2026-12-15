@@ -92,7 +92,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from joy_mapping import JOY_HZ
 from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
@@ -101,6 +101,7 @@ from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
 from shared.schemas.robot_capabilities import capabilities_for
+from tilt_flight import FlightStop, TiltFlightWalk
 from walk_score import WalkScore, WalkScorer
 
 # The approach cap (2026-11-19). The robot needs 0.74-0.89 s to stop (measured
@@ -451,12 +452,13 @@ class WalkLocalisationGate:
         self._max_offset = (0.0, 0.0)
         self._max_jump = (0.0, 0.0)
         self._on_flight = 0
+        self._was_flight = False
 
     def _flight(self, now: float) -> bool:
         """On a flight now (FlightTilt). Leaving one starts every run afresh,
         and the silence clock with it, so the landing is judged on its own."""
-        was = self.tilt.on_flight
-        on = self.tilt.update(now)
+        was = self._was_flight
+        on = self._was_flight = self.tilt.update(now)
         if was and not on:
             self._poor, self._offsets, self._unavailable = [], 0, 0
             self._last_at = None
@@ -656,6 +658,17 @@ class NavSupervisor:
         # the armed goal; the link hands it each one as it is read.
         self.walk_gate = WalkLocalisationGate(enabled=walk_check)
         link.on_walk_check = self.walk_gate.add
+        # THE FLIGHT WALK (tilt_flight.py, 2026-12-13): on a flight -- the
+        # walk gate's FlightTilt, whatever the zones say -- the supervisor
+        # stops following Nav2 and walks it straight on, then hands back at
+        # level ground. Needs odometry (main wires stairs_odometry); without
+        # it, Nav2 drives the flight as before. Not while a staircase walked
+        # with Nav2 goals holds its own flight_lock.
+        self.flight_odometry: Optional[Callable[[], Any]] = None
+        self.tilt_walk = TiltFlightWalk()
+        # Told True when the flight walk takes over and False when it hands
+        # back (NavGoalController: no stuck rules meanwhile, Nav2 re-sent).
+        self.on_flight_walk: Optional[Callable[[bool], None]] = None
 
     @property
     def cmd_vel_stale_s(self) -> float:
@@ -736,6 +749,7 @@ class NavSupervisor:
         self._speed_cap = None
         self._gait = None
         self._goal_xy = None
+        self._end_flight_walk("the goal ended")
         self._end_walk_gate()
         self._closed_loop_goal(begin=False)
         self._walk_score(begin=False)
@@ -844,12 +858,19 @@ class NavSupervisor:
             return reason
         position = self._position.get_position()  # once: both rules judge the same pose
         self._judged_position = position  # and the walk scorecard reads it, no second call
-        if position.quality == "lost":
+        # On the flight walk the map pose is not what drives (odometry is),
+        # and AMCL with the lidar tilted is the least trustworthy it gets: a
+        # lost or broken pose waits for the landing, where the walk check
+        # judges it afresh. The zones are still enforced on any pose it has.
+        flight = self.tilt_walk.active or (self.flight_odometry is not None and self.flight_lock is None
+                                           and self.walk_gate.tilt.on_flight)
+        if position.quality == "lost" and not flight:
             return "localization_lost"
         x, y = position.x_m, position.y_m
-        if not (_finite(x) and _finite(y)):
+        finite = _finite(x) and _finite(y)
+        if not finite and not flight:
             return "position_not_finite"
-        reason = self._zone_check(x, y)
+        reason = self._zone_check(x, y) if finite else None
         if reason is not None:
             return reason
         now = self._clock()
@@ -969,6 +990,8 @@ class NavSupervisor:
         if reason is not None:
             await self._refuse(reason)
             return
+        if await self._flight_walk_tick():
+            return
         sample = self._link.last_cmd_vel
         fresh = sample is not None and self._clock() - sample.captured_at <= self._stale_s
         # After a steering failure with the robot boxed in: a backward step
@@ -1044,6 +1067,57 @@ class NavSupervisor:
             vx, vy, wz = self._flight_filter(vx, vy, wz)
         self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
         await self._send_drive((vx, vy, wz))
+
+    def _flight_walk_wanted(self) -> bool:
+        if self.flight_odometry is None or self.flight_lock is not None:
+            return False
+        return self.walk_gate.tilt.update(self._clock())
+
+    def _tell_flight_walk(self, active: bool) -> None:
+        if self.on_flight_walk is None:
+            return
+        try:
+            self.on_flight_walk(active)
+        except Exception:  # noqa: BLE001 -- telling must never affect the walk
+            logger.exception("flight walk listener failed")
+
+    def _end_flight_walk(self, why: str) -> None:
+        if self.tilt_walk.active:
+            self.tilt_walk.end(why)
+            self._tell_flight_walk(False)
+
+    async def _flight_walk_tick(self) -> bool:
+        """The flight walk (tilt_flight.py): True when it drove this tick."""
+        if not self._flight_walk_wanted():
+            self._end_flight_walk("level ground again; following Nav2")
+            return False
+        now = self._clock()
+        try:
+            odom = self.flight_odometry()  # type: ignore[misc]
+        except Exception as exc:  # noqa: BLE001
+            odom = None
+            logger.warning("flight walk: odometry failed: %r", exc)
+        try:
+            if not self.tilt_walk.active:
+                self.tilt_walk.begin(odom, now)
+                self._turnaround.stop()
+                self._tell_flight_walk(True)
+            vx, wz = self.tilt_walk.step(odom, now)
+        except FlightStop as stop:
+            await self._refuse(str(stop))   # ends the walk, after disarming
+            return True
+        self._score_tick(vx, wz)
+        self._driving = True
+        self.last_sent = (vx, 0.0, wz)
+        try:
+            # A steady stick, not trimmed against the measured speed: on a
+            # step the measurement is what lies (the operator's own stick).
+            await self._drive.set_velocity(
+                (vx, 0.0, wz), NAV_GAIT, speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
+                closed_loop=False)
+        except Exception as exc:  # noqa: BLE001
+            await self._refuse(f"drive_failed: {exc}")
+        return True
 
     def _flight_filter(self, vx: float, vy: float, wz: float) -> tuple:
         """On a flight (flight_lock): forward only, no sideways, the yaw rate
@@ -1162,7 +1236,10 @@ class NavSupervisor:
         """Stop, cancel the goal, tell the operator -- each step attempted
         whatever the one before it did. Never raises an Exception."""
         # Flags first and the stop the first await: nothing may slip in ahead.
+        # Disarmed before the flight walk ends, so its listener never sends
+        # the goal back to Nav2 on the way to a refusal.
         self._armed = False
+        self._end_flight_walk(f"stopped: {reason}")
         self._owner = None
         self._speed_cap = None
         self._gait = None

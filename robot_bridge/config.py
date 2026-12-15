@@ -563,6 +563,11 @@ class BridgeConfig:
     # the map's 1.75 m landing to 0.05 m and refused the climb at the foot
     # (landing_too_small). Off, a landing is what the map says it is.
     stairs_landing_grid: bool = False
+    # NAV_FLIGHT_WALK (2026-12-13, tilt_flight.py): a Nav2 goal that tips
+    # onto a flight is walked straight on by the bridge, not by Nav2, until
+    # level ground. Off by default (2026-12-15, the operator's call): never run
+    # on a robot; NAV_FLIGHT_WALK=true turns it on to test and compare.
+    nav_flight_walk: bool = False
     # FLIGHT CENTRING (stairs_flight_centring.py, 2026-12-14): the controller
     # steers a flight on the local scan's sides (walls, balustrades) as well
     # as odometry, where both sides (or one and the map's width) are seen.
@@ -952,6 +957,7 @@ class BridgeConfig:
             stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
             stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
             stairs_flight_centring=os.environ.get("STAIRS_FLIGHT_CENTRING", "false").strip().lower() == "true",
+            nav_flight_walk=os.environ.get("NAV_FLIGHT_WALK", "false").strip().lower() == "true",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_descend_vx=float(os.environ.get("STAIRS_DESCEND_VX", "0.2")),
             stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "0.6")),

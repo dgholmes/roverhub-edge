@@ -1492,6 +1492,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # (nav_supervisor.FlightTilt), from the same raw DDS IMU the stairs
         # level check reads; with no DDS it never pauses.
         nav.supervisor.walk_gate.tilt.pitch = latest_imu.pitch
+        nav.supervisor.tilt_walk.turn_sign = float(getattr(config, "stairs_yaw_sign", 1.0) or 1.0)
     # A lapsed console drive on a flight eases to rest (joy_driver EASE ON STAIRS).
     if drive.joy is not None:
         drive.joy.pitch = latest_imu.pitch
@@ -1660,6 +1661,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # (hybrid and controller persist where they are; plain nav2 does not).
     stairs_odometry = make_odometry(lambda: reader.last_snapshot if reader is not None else None,
                                     lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu)
+    # The flight walk (tilt_flight.py): a Nav2 goal tipping onto a flight is
+    # walked straight on by the bridge from this odometry, to level ground.
+    if nav is not None and getattr(config, "nav_flight_walk", False):
+        nav.supervisor.flight_odometry = stairs_odometry
+        logger.info("flight walk on: a nav goal that tips onto a flight is walked straight on to level ground "
+                    "(NAV_FLIGHT_WALK)")
     # Lining up with every flight before stepping on it (stairs_alignment):
     # the map's staircase, refined by the nav relay's stairs detector when it
     # agrees, planned in the floor's planning grid.
