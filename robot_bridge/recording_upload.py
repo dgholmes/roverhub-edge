@@ -225,8 +225,14 @@ class RecordingClient:
     def _fail(self, method: str, path: str, status: int, data: bytes) -> HttpError:
         doc = _doc(data)
         code, detail = _code_of(doc)
-        reason = describe_refusal(status) or (str(detail)[:300] if detail is not None
-                                               else data[:300].decode("utf-8", "replace"))
+        said = _server_says(doc)
+        if status == 403 and said:
+            # The server's own words: a 403 is not always the key (a survey
+            # recorded at another site is refused the same way).
+            reason = said[:300]
+        else:
+            reason = describe_refusal(status) or (str(detail)[:300] if detail is not None
+                                                   else data[:300].decode("utf-8", "replace"))
         return HttpError(status, code, doc, f"the server answered {status} to {method} {path}: {reason}")
 
     def put_manifest(self, survey_id: str, robot_id: str, files: List[dict],
@@ -296,9 +302,28 @@ class RecordingClient:
         raise self._fail("GET", path, status, data)
 
 
+def _server_says(doc: Any) -> Optional[str]:
+    """FastAPI's {"detail": "<text>"}, when the detail is plain text."""
+    if isinstance(doc, dict) and isinstance(doc.get("detail"), str):
+        return doc["detail"]
+    return None
+
+
+def _other_site(exc: HttpError) -> bool:
+    """The server's 403 for a survey recorded at another site than the one
+    this robot is at now (auth/deps.py device_may_use_site: "... at site X,
+    not site Y"). It is about that survey, not the key: on 2026-12-15 one
+    survey from site-dev held every COEX recording back for a day."""
+    said = _server_says(exc.doc) or ""
+    return exc.status == 403 and ", not site " in said
+
+
 def _survey_refusal(exc: HttpError) -> bool:
     """A 4xx about this survey's upload rather than about this device or the
-    server as a whole (401/403 key, 408/429 busy are the server's)."""
+    server as a whole (401/403 key, 408/429 busy are the server's), or a 403
+    for a survey recorded at another site."""
+    if _other_site(exc):
+        return True
     return 400 <= exc.status < 500 and exc.status not in (401, 403, 408, 429)
 
 

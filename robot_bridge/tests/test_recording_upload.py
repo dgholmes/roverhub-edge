@@ -826,3 +826,27 @@ async def test_a_wrong_key_backs_off_the_whole_pass(tmp_path):
     up = ru.RecordingUploader(tmp_path, client(server, "wrong"), "robot-x", lambda: False)
     with pytest.raises(ru.HttpError):
         await up.pass_once(asyncio.Event())
+
+
+async def test_a_survey_from_another_site_is_skipped_and_the_rest_copy(tmp_path):
+    """2026-12-15: a site-dev survey's 403 stopped every COEX recording."""
+    server = FakeServer()
+    make_survey(tmp_path, "old", started="2026-11-20T00:00:00+00:00")
+    make_survey(tmp_path, "new", started="2026-12-15T00:00:00+00:00")
+    real = server.__call__
+
+    def guarded(method, url, headers, body, timeout, max_bytes):
+        if "/surveys/old/" in url:
+            return server._json(403, {"detail": "this device key belongs to robot-x at site coex, not site site-dev"})
+        return real(method, url, headers, body, timeout, max_bytes)
+
+    up = uploader(guarded, tmp_path, skip_survey_s=3600)
+    done = await up.pass_once(asyncio.Event())
+    assert done == {"new": "copied", "old": "skipped"}
+
+
+def test_a_403_reports_the_server_s_own_words(tmp_path):
+    def refuse(method, url, headers, body, timeout, max_bytes):
+        return 403, json.dumps({"detail": "this device key belongs to robot-x at site coex, not site site-dev"}).encode()
+    with pytest.raises(ru.HttpError, match="not site site-dev"):
+        client(refuse).status("old")
