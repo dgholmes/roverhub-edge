@@ -42,7 +42,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import rebuild as rebuild_module
-from .common import REBUILD_SHARE, PipelineResult, Report
+from . import sources
+from .common import REBUILD_SHARE, STAGE_REBUILD, PipelineRefused, PipelineResult, Report
 from .config import PipelineConfig
 
 logger = logging.getLogger("survey_pipeline")
@@ -157,7 +158,8 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          config: Optional[PipelineConfig] = None, fresh: bool = False,
                          timeout_s: float = DEFAULT_TIMEOUT_S,
                          rebuilder=None, rebuild: Optional[bool] = None,
-                         reprocess: bool = False, rebuild_watch=None) -> PipelineResult:
+                         reprocess: bool = False, rebuild_watch=None,
+                         window=None) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
     and the recorders stopped): rebuild the map from the recording (unless
     SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
@@ -174,13 +176,21 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     SURVEY_REBUILD=0: someone asked for it. `rebuild` False or None is the
     rebuild as after Stop & save (a finished one is reused). `rebuild_watch`
     (a rebuild.RebuildWatch, 0.0.53) hears the rebuild's attempts as they go:
-    the bridge's preview map and numbers."""
+    the bridge's preview map and numbers.
+
+    `window` = (start, end), seconds from the bag's start (end None = to the
+    end), rebuilds only that part of the recording (rebuild.py, A WINDOW),
+    turning the rebuild on as `rebuild=True` does. A window the bag cannot
+    give raises PipelineRefused (REJECTED_MERGE_WINDOW) before anything runs.
+    A window whose path the legs flag ends done with the check's numbers in
+    `details["rebuild"]` and nothing uploaded; one that was not rebuilt ends
+    with an error. Neither ever falls back to the live map."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
     plain = _plain(params)
     if reprocess:
         plain["reprocess"] = True
-    if rebuild:
+    if rebuild or window is not None:
         config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, enabled=True))
     share, note = 0.0, None
     if config.rebuild.enabled and survey_dir.is_dir():
@@ -189,16 +199,29 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
         async def rebuild_report(stage: str, fraction: float) -> None:
             await _call_report(report, stage, round(share * float(fraction), 4))
 
-        extra = {"watch": rebuild_watch} if rebuild_watch is not None else {}
+        extra: dict = {"watch": rebuild_watch} if rebuild_watch is not None else {}
+        if window is not None:
+            extra["window"] = window
         try:
             outcome = await (rebuilder or rebuild_module.rebuild_survey)(
                 survey_dir, plain, config, rebuild_report, fresh=bool(fresh or rebuild), **extra)
             note = outcome.note
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, PipelineRefused):
             raise
-        except Exception:  # noqa: BLE001 -- the live map is the fallback; never the run
+        except Exception as error:  # noqa: BLE001 -- the live map is the fallback; never the run
+            if window is not None:
+                logger.exception("survey pipeline: the window's rebuild failed; nothing is uploaded")
+                return _window_result(plain, window, None, "the window's rebuild failed: {}".format(error))
             logger.exception("survey pipeline: the rebuild failed; the live map is used")
             note = "with the live map: the rebuild failed"
+        else:
+            if window is not None and (outcome.stop or outcome.used != sources.REBUILT):
+                await _call_report(report, "{} (nothing uploaded)".format(STAGE_REBUILD),
+                                   1.0)
+                return _window_result(plain, window, outcome,
+                                      outcome.stop or "the window was not rebuilt")
+    elif window is not None:
+        return _window_result(plain, window, None, "the survey folder {} is missing".format(survey_dir))
 
     async def child_report(stage: str, progress: float) -> None:
         text = "{} ({})".format(stage, note) if note else stage
@@ -209,6 +232,20 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     log_path = survey_dir / "pipeline" / "pipeline.log" if survey_dir.is_dir() else None
     return await _run(job, config, child_report if report is not None else None, log_path,
                       timeout_s)
+
+
+def _window_result(plain: dict, window, outcome, why: str) -> PipelineResult:
+    """A window that stops before the upload (rebuild.py, A WINDOW): done with
+    the legs check's numbers when its path was flagged, else an error."""
+    record = outcome.record if outcome is not None else {}
+    flagged = outcome is not None and outcome.used == sources.REBUILT
+    details = {"rebuild": {
+        "window": [float(window[0] or 0.0), None if window[1] is None else float(window[1])],
+        "dir": sources.window_name(window), "uploaded": False,
+        "legs": ((record.get("legs") or {}).get("used")), "attempts": record.get("attempts") or []}}
+    return PipelineResult(survey_id=plain.get("survey_id"), map_id=plain.get("map_id"),
+                          error=None if flagged else why, warnings=[why] if flagged else [],
+                          details=details)
 
 
 async def stop_rebuild(survey_dir, *, config: Optional[PipelineConfig] = None) -> list:

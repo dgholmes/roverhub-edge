@@ -122,6 +122,18 @@ class PipelineError(RuntimeError):
     """A step failed in a way the operator should be told about, in plain words."""
 
 
+class PipelineRefused(PipelineError):
+    """Refused before anything started: '<CODE>: <plain words>', the shape of
+    the bridge's survey_controller.SurveyRejected (which the pipeline cannot
+    import), so the bridge can hand `code` and `sentence` straight on.
+    Not a failed run: callers that fall back on a PipelineError re-raise it."""
+
+    def __init__(self, code: str, sentence: str) -> None:
+        super().__init__("{}: {}".format(code, sentence))
+        self.code = code
+        self.sentence = sentence
+
+
 @dataclass
 class PipelineResult:
     """What a run made. `error` is None on success; then `map_id` is the draft

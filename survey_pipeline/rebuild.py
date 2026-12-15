@@ -90,6 +90,29 @@ the preview must never be why a rebuild falls behind. Each attempt's record
 says whether a preview watched it (`preview`), so a miss can be attributed;
 SURVEY_REBUILD_PREVIEW=0 turns it off. A watch that fails never ends a
 rebuild.
+
+A WINDOW (tail recovery, 2026-12-15 spec sec. 9). `rebuild_survey(window=
+(start, end))` rebuilds only part of the bag: COEX's FAST-LIO2 diverged at
+49:40, and the tail after it is fitted onto the first part's map floor. The
+window is in SECONDS FROM THE BAG'S START -- the clock `ros2 bag play
+--start-offset` counts on, whose zero is the bag's earliest message on any
+topic -- not the lidar-header clock merge_seed's t0 is on
+(window_from_header_clock converts). `end` None is the bag's end. Then:
+
+  * check_window refuses a window the bag cannot give (REJECTED_MERGE_WINDOW,
+    PipelineRefused) before anything is spawned;
+  * the player gets `--start-offset <start>`; with an end, the runner stops
+    it after (end - start) / rate of wall time (plus WINDOW_END_GRACE_S), and
+    that is a finished play;
+  * everything goes to the window's own folder (sources.window_name): the
+    parent's pipeline/rebuild/ and its rebuild.json are never touched;
+  * keeping up counts the WINDOW's scans (window_scans), not the bag's;
+  * the attempts, the slower retry and the legs check are the whole bag's,
+    on the window's own path (FAST-LIO2 starts cold at the window's start);
+  * a window is never "the live map": the live map is the whole survey's,
+    the very one that went wrong. One that did not keep up, failed, or whose
+    path the legs flag ends with RebuildOutcome.stop set, and runner.py
+    uploads nothing (the spec: the tail's legs check runs before upload).
 """
 from __future__ import annotations
 
@@ -108,8 +131,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import legs_check, mcap_lite, retention, sources
-from .common import (PipelineError, STAGE_BREAK_CHECK, STAGE_LEGS_CHECK, STAGE_REBUILD, STAGE_REBUILD_AGAIN,
-                     STAGE_REBUILD_SAVE)
+from .common import (PipelineError, PipelineRefused, STAGE_BREAK_CHECK, STAGE_LEGS_CHECK,
+                     STAGE_REBUILD, STAGE_REBUILD_AGAIN, STAGE_REBUILD_SAVE)
 from .config import PipelineConfig, RebuildOptions
 from .fastlio import ENV_SCRIPT, save_fastlio_map
 
@@ -141,6 +164,13 @@ LEFTOVER_STOP_S = 5.0
 # Attempt 1 fills this much of the rebuild's progress; a retry the rest.
 FIRST_ATTEMPT_SHARE = 0.9
 CUT_START_SLACK_S = 5.0
+# A window with an end: the player is stopped this much wall time after
+# (end - start) / rate, for `ros2 bag play`'s own start-up (a play cut short
+# loses scans the keep-up check counts; a few scans past the end cost nothing).
+WINDOW_END_GRACE_S = 2.0
+REJECTED_MERGE_WINDOW = "REJECTED_MERGE_WINDOW"
+
+Window = Optional[Tuple[float, Optional[float]]]
 
 ProgressFn = Callable[[str, float], Awaitable[None]]
 
@@ -225,6 +255,8 @@ class Plan:
     domain_id: int
     params_file: str
     env_script: Path = ENV_SCRIPT
+    # (start, end) seconds from the bag's start; end None = to the end (A WINDOW).
+    window: Window = None
 
     @property
     def node(self) -> str:
@@ -232,7 +264,14 @@ class Plan:
 
     @property
     def out(self) -> Path:
-        return sources.rebuild_dir(self.survey_dir)
+        return sources.rebuild_dir(self.survey_dir, self.window)
+
+    def play_wall_s(self, rate: float) -> Optional[float]:
+        """With a window's end: the wall seconds after which the runner stops
+        the player. None: the player ends by itself, at the bag's end."""
+        if self.window is None or self.window[1] is None:
+            return None
+        return (float(self.window[1]) - float(self.window[0])) / float(rate) + WINDOW_END_GRACE_S
 
     @property
     def map_file(self) -> Path:
@@ -259,8 +298,9 @@ class Plan:
             source = [str(self.bag_dir)]
         else:
             source = [str(self.bag_file), "-s", "mcap"]
+        offset = ["--start-offset", sources.format_seconds(self.window[0])] if self.window else []
         return ["ros2", "bag", "play", *source, "--topics", LIDAR_TOPIC, IMU_TOPIC,
-                "--rate", _fmt_rate(rate)]
+                "--rate", _fmt_rate(rate), *offset]
 
     def wrap(self, argv: List[str]) -> List[str]:
         line = ". {} >/dev/null 2>&1; {}exec {}".format(
@@ -374,16 +414,26 @@ async def stop_leftovers(survey_dir: Path, system: Optional[System] = None,
     """Stop whatever a previous rebuild of THIS survey left running (a bridge
     that died mid-rebuild): the pids in pipeline/rebuild/pids.json whose
     command line still carries their marker, and any process naming this
-    survey's rebuild node. Returns the pids signalled. Never raises."""
+    survey's rebuild node. Returns the pids signalled. Never raises.
+    A window's rebuild (pipeline/rebuild-*/pids.json) is found the same way."""
     system = system or System()
-    out = sources.rebuild_dir(survey_dir)
+    work = sources.work_dir(survey_dir)
+    pid_files = [sources.rebuild_dir(survey_dir) / PIDS_FILE]
     try:
-        doc = json.loads((out / PIDS_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        doc = None
-    node = (doc or {}).get("node") or node_name(Path(survey_dir).name)
+        pid_files += sorted(work.glob(sources.REBUILD + "-*/" + PIDS_FILE))
+    except OSError:
+        pass
+    docs = []
+    for path in pid_files:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            docs.append(doc)
+    node = next((d.get("node") for d in docs if d.get("node")), None) or node_name(Path(survey_dir).name)
     ours: Dict[int, Tuple[str, bool]] = {}
-    for entry in (doc or {}).get("processes", []):
+    for entry in [e for d in docs for e in (d.get("processes") or [])]:
         try:
             pid = int(entry["pid"])
         except (KeyError, TypeError, ValueError):
@@ -405,10 +455,11 @@ async def stop_leftovers(survey_dir: Path, system: Optional[System] = None,
             # Only one still carrying what made it ours: never a reused pid.
             if system.alive(pid) and matches(system.cmdline(pid), *marker):
                 system.signal(pid, _sig("SIGKILL"))
-    try:
-        (out / PIDS_FILE).unlink()
-    except OSError:
-        pass
+    for path in pid_files:
+        try:
+            path.unlink()
+        except OSError:
+            pass
     return sorted(ours)
 
 
@@ -463,6 +514,76 @@ async def bag_span(bag_dir: Path, bag_file: Path, survey_dir: Path) -> Tuple[int
         except (OSError, ValueError, TypeError, AttributeError):
             seconds = 0.0
     return int(scans or 0), float(seconds or 0.0)
+
+
+def check_window(bag_s: float, window: Window) -> None:
+    """Refuse (PipelineRefused, REJECTED_MERGE_WINDOW) a window the bag cannot
+    give: one starting before 0 or at/after the bag's end, ending at or before
+    its start, or shorter than the gravity window plus a second (the gravity
+    prior is read from the window's first GRAVITY_WINDOW_S, robot still).
+    `bag_s` and the window are seconds from the bag's start; end None = the
+    bag's end. Review Focus 3: called before anything is spawned."""
+    # merge_seed imports numpy; this module runs in the bridge, which must not need it.
+    from .merge_seed import GRAVITY_WINDOW_S
+    if window is None:
+        return
+    start = float(window[0] or 0.0)
+    end = None if window[1] is None else float(window[1])
+    bag_s = float(bag_s)
+    shortest = GRAVITY_WINDOW_S + 1.0
+
+    def refuse(sentence: str) -> None:
+        raise PipelineRefused(REJECTED_MERGE_WINDOW, sentence)
+
+    if not all(map(_finite, (start, bag_s) + (() if end is None else (end,)))):
+        refuse("the window's times are not numbers")
+    if start < 0:
+        refuse("the window starts before the recording ({:.1f} s)".format(start))
+    if start >= bag_s:
+        refuse("the window starts at {:.1f} s, but the recording is only {:.1f} s long".format(
+            start, bag_s))
+    if end is not None and end <= start:
+        refuse("the window ends ({:.1f} s) before it starts ({:.1f} s)".format(end, start))
+    length = min(end, bag_s) - start if end is not None else bag_s - start
+    if length < shortest:
+        refuse("the window is {:.1f} s long; it needs at least {:.0f} s (the robot standing still "
+               "for {:.0f} s at its start, and more to rebuild)".format(length, shortest,
+                                                                        GRAVITY_WINDOW_S))
+
+
+def _finite(value: float) -> bool:
+    return value == value and value not in (float("inf"), float("-inf"))
+
+
+def window_scans(bag_file: Path, window: Window) -> Tuple[int, Optional[int]]:
+    """(/livox/lidar scans the window plays, the bag's start in ns), by reading
+    the file. The bag starts at its earliest message on ANY topic, as
+    `ros2 bag play --start-offset` counts (rosbag2 adds the offset to the
+    bag's starting_time); a scan is in the window by its receive time
+    (log_time), which is what the player schedules on. Blocking: call it in a
+    thread."""
+    times: List[int] = []
+    first: Optional[int] = None
+    with open(bag_file, "rb") as handle:
+        for _schema, channel, message in mcap_lite.Reader(handle).iter_messages():
+            first = message.log_time if first is None else min(first, message.log_time)
+            if channel.topic == LIDAR_TOPIC:
+                times.append(message.log_time)
+    if first is None or window is None:
+        return len(times), first
+    lo = first + int(round(float(window[0] or 0.0) * 1e9))
+    hi = None if window[1] is None else first + int(round(float(window[1]) * 1e9))
+    return sum(1 for t in times if t >= lo and (hi is None or t < hi)), first
+
+
+def window_from_header_clock(t_s: float, epoch_ns: int, clock_offset_s: float,
+                             bag_start_ns: int) -> float:
+    """A time on the lidar-header (recording) clock -- merge_seed's t0: seconds
+    since Recording.epoch_ns, the first lidar header -- as seconds from the
+    bag's start, the window's clock. A header is received `clock_offset_s`
+    after its stamp (Recording.clock_offset_s); `bag_start_ns` is window_scans'
+    second value."""
+    return (int(epoch_ns) + float(t_s) * 1e9 + float(clock_offset_s) * 1e9 - int(bag_start_ns)) / 1e9
 
 
 async def count_poses(odometry_dir: Path) -> int:
@@ -566,10 +687,24 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
             _write_pids(out, plan.node, procs, markers)
             record["nice"] = {role: system.niceness(p.pid) for role, p in procs.items()}
             played_from = clock()
+            play_wall_s = plan.play_wall_s(rate)
+            stopped_at_end = False
             total_min = max(bag_seconds / 60.0, 0.0)
             await report("{} (0 of {:.0f} min)".format(stage, total_min), lo)
             while True:
-                if await _wait(procs["player"], poll_s):
+                wait_s = poll_s
+                if play_wall_s is not None:
+                    left = play_wall_s - (clock() - played_from)
+                    if left <= 0:
+                        # The window's end: stop the player; the play is finished.
+                        system.signal(procs["player"].pid, _sig("SIGINT"))
+                        if not await _wait(procs["player"], PLAYER_STOP_S):
+                            system.signal(procs["player"].pid, _sig("SIGKILL"))
+                            await _wait(procs["player"], 2.0)
+                        stopped_at_end = True
+                        break
+                    wait_s = min(poll_s, left)
+                if await _wait(procs["player"], wait_s):
                     break
                 if procs["fastlio"].returncode is not None:
                     problem = "FAST-LIO2 stopped during the rebuild (exit {}; see {})".format(
@@ -594,7 +729,8 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 await _tell_watch(watch, "attempt_progress", number, played)
                 await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
                              lo + (hi - lo) * min(fraction, 1.0))
-            if problem is None and not cut_here and procs["player"].returncode not in (0, None):
+            if (problem is None and not cut_here and not stopped_at_end
+                    and procs["player"].returncode not in (0, None)):
                 problem = "ros2 bag play failed (exit {}; see {})".format(
                     procs["player"].returncode, logs["player"])
             if problem is None:
@@ -775,11 +911,13 @@ class _Legs:
 class RebuildOutcome:
     """`used` is "rebuild" or "live". `warning` is for the operator (a
     fallback); `note` is the short form runner.py adds to the later stages'
-    text. `record` is rebuild.json."""
+    text. `record` is rebuild.json. `stop` (a window only, A WINDOW): why
+    nothing may be uploaded from it, in plain words; None = go on."""
     used: str
     warning: Optional[str]
     note: Optional[str]
     record: dict
+    stop: Optional[str] = None
 
 
 def _bag_fingerprint(bag_file: Path) -> List[Any]:
@@ -800,13 +938,37 @@ def _log_line(survey_dir: Path, text: str) -> None:
 
 def _outcome(record: dict) -> RebuildOutcome:
     return RebuildOutcome(used=record.get("used", sources.LIVE), warning=record.get("warning"),
-                          note=record.get("note"), record=record)
+                          note=record.get("note"), record=record, stop=record.get("stopped"))
 
 
 def _why_behind(attempt: dict, threshold: float) -> str:
     return ("FAST-LIO2 replaying the recording at rate {} made {:,} poses for {:,} scans "
             "({:.1%}; it must reach {:.0%})".format(_fmt_rate(attempt["rate"]), attempt["poses"],
                                                      attempt["scans"], attempt["ratio"], threshold))
+
+
+def _window_stop(window: Window, why: str) -> str:
+    return ("the window {} of the recording was not rebuilt ({}), so nothing was uploaded; the "
+            "live map is the whole survey's and is never used for a window".format(
+                sources.window_label(window), why))
+
+
+def _window_verdict(record: dict, window: Window) -> None:
+    """A window's warning and `stopped` (A WINDOW): never the live map, and a
+    path the legs flag is not uploaded (spec sec. 9: the tail may diverge
+    again at the same spot)."""
+    if record["used"] != sources.REBUILT:
+        record["stopped"] = record["warning"] = _window_stop(window, record["why"])
+        return
+    legs = (record.get("legs") or {}).get("used") or {}
+    if legs.get("available") and not legs.get("agrees"):
+        record["stopped"] = record["warning"] = (
+            "{}. Nothing was uploaded from this window: move its start past that place, or walk "
+            "the ground there again".format(record.get("legs_warning") or
+                                            "The window's path disagrees with the legs"))
+    else:
+        record["stopped"] = None
+        record["warning"] = record.get("legs_warning")
 
 
 def _nice_now() -> Optional[int]:
@@ -823,17 +985,28 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                          recorder_wait_s: float = RECORDER_READY_S,
                          settle_s: float = SETTLE_AFTER_PLAY_S,
                          save=save_fastlio_map, poll_s: float = POLL_S,
-                         watch: Optional[RebuildWatch] = None) -> RebuildOutcome:
+                         watch: Optional[RebuildWatch] = None,
+                         window: Window = None) -> RebuildOutcome:
     """Rebuild `survey_dir`'s map and path from its bag, decide whether the
     pipeline uses them, and write pipeline/rebuild/rebuild.json. Never raises
     for a failed rebuild: the outcome is the live map then, with a warning.
     `report(stage, fraction)` gets the rebuild's own 0..1 (async); `watch`
-    hears each attempt as it goes (WATCHING IT)."""
+    hears each attempt as it goes (WATCHING IT).
+
+    `window` = (start, end): seconds from the BAG'S START (the clock of
+    `ros2 bag play --start-offset`, not the lidar-header clock; see A WINDOW
+    and window_from_header_clock), end None = to the end. It is rebuilt into
+    its own folder and record, even with SURVEY_REBUILD=0 (it was asked for),
+    and raises PipelineRefused (REJECTED_MERGE_WINDOW) before anything starts
+    for a window the bag cannot give. A window never falls back to the live
+    map: see RebuildOutcome.stop."""
     survey_dir = Path(survey_dir)
     options = config.rebuild
     system = system or System()
     params = dict(params or {})
     survey_id = str(params.get("survey_id") or survey_dir.name)
+    if window is not None:
+        window = (float(window[0] or 0.0), None if window[1] is None else float(window[1]))
 
     async def tell(stage: str, fraction: float) -> None:
         if report is None:
@@ -848,21 +1021,34 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                               "params_file": options.params_file,
                               "kept_up_ratio": float(options.kept_up_ratio),
                               "started_at": _now(), "bridge_nice": _nice_now(), "attempts": []}
-    if not options.enabled:
+    if window is not None:
+        record["window"] = list(window)
+
+    def write(rec: dict) -> None:
+        sources.write_record(survey_dir, rec, window)
+
+    if not options.enabled and window is None:
         record.update({"used": sources.LIVE, "disabled": True, "finished_at": _now(),
                        "why": "rebuilding the map is turned off (SURVEY_REBUILD=0)",
                        "warning": None, "note": None})
-        sources.write_record(survey_dir, record)
+        write(record)
         return _outcome(record)
     try:
         bag_dir, bag_file = sources.find_lidar_bag(survey_dir)
     except PipelineError as error:
         record.update({"used": sources.LIVE, "finished_at": _now(), "why": str(error),
                        "warning": None, "note": None})
-        sources.write_record(survey_dir, record)
+        if window is not None:
+            record["stopped"] = record["warning"] = _window_stop(window, str(error))
+        write(record)
         return _outcome(record)
+    span: Optional[Tuple[int, float]] = None
+    if window is not None:
+        # Review Focus 3: refused before anything is spawned or written.
+        span = await bag_span(bag_dir, bag_file, survey_dir)
+        check_window(span[1], window)
     fingerprint = _bag_fingerprint(bag_file)
-    previous = sources.read_record(survey_dir)
+    previous = sources.read_record(survey_dir, window)
     if (not fresh and previous and previous.get("finished_at") and not previous.get("disabled")
             and previous.get("bag") == fingerprint):
         _log_line(survey_dir, "already done ({}): {}".format(previous.get("used"), previous.get("why")))
@@ -871,24 +1057,38 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
     record["bag"] = fingerprint
     await stop_leftovers(survey_dir, system)
     if fresh:
-        _clear(sources.rebuild_dir(survey_dir))
+        _clear(sources.rebuild_dir(survey_dir, window))
     plan = Plan(survey_id=survey_id, survey_dir=survey_dir, bag_dir=bag_dir, bag_file=bag_file,
-                domain_id=int(options.domain_id), params_file=options.params_file)
+                domain_id=int(options.domain_id), params_file=options.params_file, window=window)
     started = clock()
     with retention.Running(survey_dir):
         try:
             await tell(STAGE_REBUILD, 0.0)
-            scans, seconds = await bag_span(bag_dir, bag_file, survey_dir)
+            scans, seconds = span or await bag_span(bag_dir, bag_file, survey_dir)
+            what = "the recording"
+            if window is not None:
+                # Keeping up is judged on the window's own scans (spec sec. 9).
+                record.update({"recording_scans": scans, "recording_seconds": round(seconds, 1)})
+                scans, bag_start = await asyncio.to_thread(window_scans, bag_file, window)
+                seconds = (min(window[1], seconds) if window[1] is not None else seconds) - window[0]
+                record["bag_start_ns"] = bag_start
+                what = "the window {} of the recording".format(sources.window_label(window))
             record.update({"scans": scans, "bag_seconds": round(seconds, 1)})
-            _log_line(survey_dir, "FAST-LIO2 on {} ({:,} scans, {:.1f} min) as {} in ROS domain {} "
-                      "(localhost only)".format(bag_file, scans, seconds / 60, plan.node,
-                                                plan.domain_id))
+            _log_line(survey_dir, "FAST-LIO2 on {} of {} ({:,} scans, {:.1f} min) as {} in ROS domain "
+                      "{} (localhost only)".format(what, bag_file, scans, seconds / 60, plan.node,
+                                                   plan.domain_id))
             if scans <= 0:
-                raise PipelineError("the recording has no lidar scans to rebuild from")
+                raise PipelineError("{} has no lidar scans to rebuild from".format(what))
             rate = float(options.rate)
             legs = _Legs(bag_file, plan, enabled=options.legs_check)
-            await tell(STAGE_BREAK_CHECK, 0.0)
-            cut = await legs.live_break()
+            # A WINDOW is not cut at the live path's break: the live path is the
+            # whole survey's (the one that went wrong), its break times count
+            # from the survey's start, and a tail window is the recovery from
+            # that break -- it is judged on its own path (_window_verdict).
+            cut = None
+            if window is None:
+                await tell(STAGE_BREAK_CHECK, 0.0)
+                cut = await legs.live_break()
             stop_at_s: Optional[float] = None
             if cut is not None and seconds > 0:
                 # THE BREAK: replay only what came before it. The expected
@@ -955,14 +1155,16 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
             record.update({"used": sources.LIVE, "cancelled": True, "warning": None, "note": None,
                            "why": "the rebuild was stopped before it finished"})
             record["wall_s"] = round(clock() - started, 1)
-            sources.write_record(survey_dir, record)
+            write(record)
             _log_line(survey_dir, "stopped before it finished")
             raise
         except Exception as error:  # noqa: BLE001 -- the live map is the fallback
             logger.exception("survey rebuild failed")
             record.update({"used": sources.LIVE, "why": "the rebuild failed: {}".format(error),
                            "note": "with the live map: the rebuild failed"})
-        if record["used"] == sources.LIVE:
+        if window is not None:
+            _window_verdict(record, window)
+        elif record["used"] == sources.LIVE:
             record["warning"] = (
                 "the map was not rebuilt from the recording ({}), so it is the map FAST-LIO2 made "
                 "live during the survey. If the robot was overloaded then, that map can be doubled "
@@ -976,8 +1178,13 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
             record["warning"] = broke + (". " + record["warning"] if record.get("warning") else "")
         record["wall_s"] = round(clock() - started, 1)
         record["finished_at"] = _now()
-        sources.write_record(survey_dir, record)
-    _log_line(survey_dir, "uses the {} map: {}".format(record["used"], record["why"]))
+        write(record)
+    if window is not None:
+        _log_line(survey_dir, "window {}: {}".format(
+            sources.window_name(window), "STOPPED, nothing to upload" if record.get("stopped")
+            else "rebuilt"))
+    else:
+        _log_line(survey_dir, "uses the {} map: {}".format(record["used"], record["why"]))
     if record.get("warning"):
         _log_line(survey_dir, "WARNING: " + record["warning"])
     await _tell_watch(watch, "finished", dict(record))

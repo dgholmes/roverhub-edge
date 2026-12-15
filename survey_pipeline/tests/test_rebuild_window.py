@@ -1,0 +1,246 @@
+"""rebuild.py with a window: FAST-LIO2 re-run on part of a survey's bag (tail
+recovery, docs/superpowers/specs/2026-12-15-add-survey-to-map-design.md sec. 9).
+
+The window is in seconds from the bag's start (the clock `ros2 bag play
+--start-offset` uses). Same fakes as test_rebuild.py: no ROS here.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+from pathlib import Path
+
+import pytest
+
+from bagkit import write_mcap, write_metadata
+from fake_backend import FakeBackend
+from survey_pipeline import legs_check, rebuild, sources
+from survey_pipeline.common import PipelineRefused
+from survey_pipeline.config import RebuildOptions
+from survey_pipeline.runner import process_survey
+from test_rebuild import PARAMS, SIGINT, FakeSave, FakeSystem, _config, _rebuild
+
+ENV = {"PATH": "/usr/bin", "ROS_DOMAIN_ID": "0"}
+
+
+@pytest.fixture
+def survey(survey_root, recorded):
+    return survey_root / "srv-test", recorded[1]
+
+
+def _flagged(*_args, **_kw):
+    return legs_check.Check(
+        available=True, why="checked against 99 leg poses", source="rebuild", windows=40,
+        median_m=0.4, p99_m=12.0, max_m=31.5, flagged_s=42.0,
+        stretches=[{"kind": "slip", "start_s": 3.0, "end_s": 45.0, "seconds": 42.0,
+                    "clock": "02:46:40", "at": [1.0, 2.0], "to": [30.0, 2.0], "max_m": 31.5,
+                    "lio_m": 40.0, "legs_m": 8.0}])
+
+
+# --------------------------------------------------------------------------
+# the player
+# --------------------------------------------------------------------------
+
+def test_player_has_start_offset(survey):
+    sdir, _ = survey
+    bag_dir, bag_file = sources.find_lidar_bag(sdir)
+    plan = rebuild.Plan(survey_id="srv-test", survey_dir=sdir, bag_dir=bag_dir, bag_file=bag_file,
+                        domain_id=78, params_file="x.yaml", window=(5.0, 9.0))
+    argv = plan.player(0.5)
+    assert argv[argv.index("--start-offset") + 1] == "5"
+    assert argv[argv.index("--rate") + 1] == "0.5"
+    whole = rebuild.Plan(survey_id="srv-test", survey_dir=sdir, bag_dir=bag_dir, bag_file=bag_file,
+                         domain_id=78, params_file="x.yaml")
+    assert "--start-offset" not in whole.player(1.0)
+
+    # A window with an end: the runner stops the player after (end - start) / rate
+    # of wall time, and that is a finished play, not a failed one.
+    ticks = iter(x * 0.25 for x in range(10**6))
+    system = FakeSystem(play_s=None, poses=(500,))        # the player never ends by itself
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, window=(5.0, 9.0),
+                          clock=lambda: next(ticks))
+    (player,) = [p for p in system.spawned if p.role == "player"]
+    assert "--start-offset 5" in player.argv[2]
+    assert (player.pid, SIGINT, True) in system.signals
+    (attempt,) = outcome.record["attempts"]
+    assert attempt["problem"] is None and attempt["kept_up"]
+    assert outcome.used == "rebuild" and outcome.record["bag_seconds"] == 4.0
+    assert outcome.record["window"] == [5.0, 9.0]
+
+
+# --------------------------------------------------------------------------
+# outputs
+# --------------------------------------------------------------------------
+
+def test_window_outputs_do_not_touch_parent_rebuild(survey):
+    sdir, _ = survey
+    _rebuild(sdir, _config(sdir.parent), FakeSystem())
+    parent = sources.rebuild_dir(sdir)
+    parent_record = (parent / "rebuild.json").read_bytes()
+    parent_map = (parent / "map.pcd").read_bytes()
+    parent_odom = sorted(p.name for p in (parent / "odometry").iterdir())
+
+    # Not the parent's finished record (same bag): the window runs; `fresh`
+    # clears the window's own folder only.
+    for fresh in (False, True):
+        system = FakeSystem(poses=(500,))
+        outcome, _ = _rebuild(sdir, _config(sdir.parent), system, window=(5.0, None), fresh=fresh)
+        assert len(system.spawned) == 3 and outcome.used == "rebuild"
+
+    out = sdir / "pipeline" / "rebuild-5-end"
+    assert sources.rebuild_dir(sdir, (5.0, None)) == out
+    assert sources.rebuild_dir(sdir, (2960.5, 3000.0)).name == "rebuild-2960.5-3000"
+    assert (out / "map.pcd").is_file() and sources.rebuilt_odometry_file(sdir, (5.0, None))
+    record = json.loads((out / "rebuild.json").read_text())
+    assert record["window"] == [5.0, None] and record["used"] == "rebuild"
+    assert sources.read_record(sdir, (5.0, None))["window"] == [5.0, None]
+    # the parent is exactly as it was, and the pipeline still reads it
+    assert (parent / "rebuild.json").read_bytes() == parent_record
+    assert (parent / "map.pcd").read_bytes() == parent_map
+    assert sorted(p.name for p in (parent / "odometry").iterdir()) == parent_odom
+    assert "window" not in sources.read_record(sdir)
+    assert sources.choose(sdir, sources.find_lidar_bag(sdir)[1]).map_file == parent / "map.pcd"
+
+    # a reused window is the window's own record
+    again = FakeSystem()
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), again, window=(5.0, None))
+    assert again.spawned == [] and outcome.record["window"] == [5.0, None]
+
+
+# --------------------------------------------------------------------------
+# keeping up: the window's own scans
+# --------------------------------------------------------------------------
+
+def _long_bag(root: Path) -> Path:
+    """36,141 lidar scans at 10 Hz, the bag's first message an IMU sample 0.5 s
+    before the first scan (the bag starts there, not at the first scan)."""
+    sdir = root / "srv-long"
+    (sdir / "bag").mkdir(parents=True)
+    t0 = 1_765_000_000_000_000_000
+    messages = [("/livox/imu", "sensor_msgs/msg/Imu", t0, b"\x00\x01\x00\x00")]
+    messages += [("/livox/lidar", "livox_ros_driver2/msg/CustomMsg", t0 + 500_000_000 + i * 100_000_000,
+                  b"\x00\x01\x00\x00") for i in range(36_141)]
+    write_mcap(sdir / "bag" / "bag_0.mcap", messages)
+    write_metadata(sdir / "bag", {"/livox/lidar": 36_141, "/livox/imu": 1})
+    return sdir
+
+
+def test_keep_up_counts_window_scans_only(tmp_path):
+    sdir = _long_bag(tmp_path)
+    bag_file = sdir / "bag" / "bag_0.mcap"
+    # scans 29,600 .. 36,140 lie at or after 2,960.5 s from the bag's start
+    assert rebuild.window_scans(bag_file, (2960.5, None)) == (6_541, 1_765_000_000_000_000_000)
+    system = FakeSystem(poses=(6_500,))
+    outcome, _ = _rebuild(sdir, _config(tmp_path), system, window=(2960.5, None))
+    (attempt,) = outcome.record["attempts"]
+    assert (attempt["scans"], attempt["poses"], attempt["ratio"]) == (6_541, 6_500, 0.9937)
+    assert attempt["kept_up"] and outcome.used == "rebuild"
+    assert outcome.record["recording_scans"] == 36_141 and outcome.record["scans"] == 6_541
+    # the whole bag's count would have said 18 % -- far behind
+    assert 6_500 / 36_141 < 0.2
+
+
+def test_window_from_header_clock():
+    # t0 = 2,980 s on the lidar-header clock (0 at the first header); headers
+    # are received 0.25 s after their stamp; the bag starts 0.5 s before the
+    # first header's receive time.
+    epoch = 1_765_000_000_000_000_000
+    start = rebuild.window_from_header_clock(2980.0, epoch_ns=epoch, clock_offset_s=0.25,
+                                             bag_start_ns=epoch + 250_000_000 - 500_000_000)
+    assert start == pytest.approx(2980.5)
+
+
+# --------------------------------------------------------------------------
+# the legs check stops a window before the upload
+# --------------------------------------------------------------------------
+
+def test_flagged_window_legs_check_stops_before_upload(survey, config_for, monkeypatch):
+    sdir, _ = survey
+    monkeypatch.setattr(rebuild.legs_check, "compare", _flagged)
+    rebuilder = functools.partial(rebuild.rebuild_survey, system=FakeSystem(poses=(500, 500)),
+                                  save=FakeSave(), env=ENV, recorder_wait_s=0.0, settle_s=0.0,
+                                  poll_s=0.005)
+    with FakeBackend() as backend:
+        result = asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+                                            config=config_for(backend.url, rebuild=RebuildOptions()),
+                                            window=(5.0, None)))
+    # done (not failed), with the check's numbers, and nothing sent
+    assert result.error is None
+    assert backend.uploads == [] and not any(m == "POST" for m, _ in backend.requests)
+    legs = result.details["rebuild"]["legs"]
+    assert legs["available"] and not legs["agrees"]
+    assert (legs["flagged_s"], legs["max_m"]) == (42.0, 31.5)
+    assert result.details["rebuild"]["uploaded"] is False
+    assert result.details["rebuild"]["window"] == [5.0, None]
+    assert result.warnings and "Nothing was uploaded" in result.warnings[0]
+    record = sources.read_record(sdir, (5.0, None))
+    assert record["stopped"] and record["used"] == "rebuild"
+    assert not (sdir / "pipeline" / "rebuild" / "rebuild.json").exists()
+
+
+def test_a_window_that_was_not_rebuilt_never_falls_back_to_the_live_map(survey, config_for):
+    sdir, _ = survey
+    rebuilder = functools.partial(rebuild.rebuild_survey, system=FakeSystem(poses=(0.5, 0.5)),
+                                  save=FakeSave(), env=ENV, recorder_wait_s=0.0, settle_s=0.0,
+                                  poll_s=0.005)
+    with FakeBackend() as backend:
+        result = asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+                                            config=config_for(backend.url, rebuild=RebuildOptions()),
+                                            window=(5.0, None)))
+    assert result.error and "was not rebuilt" in result.error
+    assert backend.uploads == []
+
+
+# --------------------------------------------------------------------------
+# Review Focus 3: a window the bag cannot give is refused before anything spawns
+# --------------------------------------------------------------------------
+
+def test_window_past_end_refused(survey):
+    sdir, _ = survey
+    for window in ((11.9, None), (30.0, 40.0), (5.0, 5.0), (6.0, 4.0), (-1.0, None)):
+        with pytest.raises(PipelineRefused) as refused:
+            rebuild.check_window(11.9, window)
+        assert refused.value.code == "REJECTED_MERGE_WINDOW"
+        assert str(refused.value).startswith("REJECTED_MERGE_WINDOW: ")
+    rebuild.check_window(11.9, (5.0, None))
+    system = FakeSystem()
+    with pytest.raises(PipelineRefused):
+        _rebuild(sdir, _config(sdir.parent), system, window=(12.0, None))
+    assert system.spawned == []
+    assert not sources.rebuild_dir(sdir, (12.0, None)).exists()
+
+
+def test_window_too_short_refused(survey, config_for):
+    sdir, _ = survey
+    from survey_pipeline.merge_seed import GRAVITY_WINDOW_S
+    with pytest.raises(PipelineRefused) as refused:
+        rebuild.check_window(11.9, (5.0, 5.0 + GRAVITY_WINDOW_S + 0.5))
+    assert refused.value.code == "REJECTED_MERGE_WINDOW"
+    with pytest.raises(PipelineRefused):
+        rebuild.check_window(11.9, (11.9 - GRAVITY_WINDOW_S - 0.5, None))   # to the end, too short
+    rebuild.check_window(11.9, (5.0, 5.0 + GRAVITY_WINDOW_S + 1.0))
+    # process_survey hands the refusal on to the bridge: it is not a failed rebuild
+    system = FakeSystem()
+    rebuilder = functools.partial(rebuild.rebuild_survey, system=system, save=FakeSave(), env=ENV,
+                                  recorder_wait_s=0.0, settle_s=0.0, poll_s=0.005)
+    with FakeBackend() as backend:
+        with pytest.raises(PipelineRefused):
+            asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+                                       config=config_for(backend.url, rebuild=RebuildOptions()),
+                                       window=(10.0, None)))
+        assert backend.requests == []
+    assert system.spawned == []
+
+
+def test_the_preview_hears_the_windows_scans_and_length(survey):
+    from test_rebuild import RecordingWatch
+    sdir, _ = survey
+    system = FakeSystem(poses=(500,))
+    watch = RecordingWatch(system)
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, window=(5.0, None), watch=watch)
+    info = next(h[1] for h in watch.heard if h[0] == "attempt_started")
+    assert info["scans"] == outcome.record["scans"] < outcome.record["recording_scans"]
+    assert info["bag_seconds"] == pytest.approx(outcome.record["recording_seconds"] - 5.0)
+    assert outcome.record["attempts"][0]["preview"] is True
+    assert watch.heard[-1][0] == "finished" and watch.heard[-1][1]["window"] == [5.0, None]

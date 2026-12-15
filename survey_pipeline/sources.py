@@ -24,6 +24,10 @@ rebuild turned off, fell behind, failed, or its files gone -- is the live
 map and path, exactly as before the rebuild existed. The live files are never
 changed by the rebuild, so they stay the fallback and the reference.
 
+A WINDOW of the bag (tail recovery, 2026-12-15) is rebuilt into its own
+pipeline/rebuild-<start>-<end|end>/ (window_name), with its own rebuild.json:
+the parent's pipeline/rebuild/ is never touched, and `choose` still reads it.
+
 Numpy-free, like everything the bridge imports (rebuild.py runs in the
 bridge; pipeline.py, which uses this too, runs in the child).
 """
@@ -55,25 +59,47 @@ def work_dir(survey_dir: Path) -> Path:
     return Path(survey_dir) / WORK
 
 
-def rebuild_dir(survey_dir: Path) -> Path:
-    return work_dir(survey_dir) / REBUILD
+Window = Optional[Tuple[Optional[float], Optional[float]]]
 
 
-def record_path(survey_dir: Path) -> Path:
-    return rebuild_dir(survey_dir) / RECORD
+def format_seconds(value: float) -> str:
+    return ("%.3f" % float(value)).rstrip("0").rstrip(".") or "0"
 
 
-def read_record(survey_dir: Path) -> Optional[dict]:
-    """pipeline/rebuild/rebuild.json, or None (none, or unreadable)."""
+def window_name(window: Window) -> str:
+    """The folder of a rebuild: `rebuild` for the whole bag, else
+    `rebuild-<start>-<end|end>` (seconds from the bag's start, e.g.
+    rebuild-2960.5-end). Tasks that read a window's outputs use this name."""
+    return REBUILD if window is None else "{}-{}".format(REBUILD, window_label(window))
+
+
+def window_label(window: Window) -> str:
+    """`<start>-<end|end>` in seconds from the bag's start, e.g. 2960.5-end."""
+    start, end = window if window is not None else (None, None)
+    return "{}-{}".format(format_seconds(start or 0.0), "end" if end is None else format_seconds(end))
+
+
+def rebuild_dir(survey_dir: Path, window: Window = None) -> Path:
+    """pipeline/rebuild/, or a window's own pipeline/rebuild-<start>-<end|end>/
+    (tail recovery: a window's rebuild never touches the parent's)."""
+    return work_dir(survey_dir) / window_name(window)
+
+
+def record_path(survey_dir: Path, window: Window = None) -> Path:
+    return rebuild_dir(survey_dir, window) / RECORD
+
+
+def read_record(survey_dir: Path, window: Window = None) -> Optional[dict]:
+    """pipeline/rebuild/rebuild.json (or the window's), or None (none, or unreadable)."""
     try:
-        data = json.loads(record_path(survey_dir).read_text(encoding="utf-8"))
+        data = json.loads(record_path(survey_dir, window).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def write_record(survey_dir: Path, record: dict) -> None:
-    path = record_path(survey_dir)
+def write_record(survey_dir: Path, record: dict, window: Window = None) -> None:
+    path = record_path(survey_dir, window)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
@@ -182,9 +208,9 @@ def find_live_map(survey_dir: Path) -> Path:
     return found[0]
 
 
-def rebuilt_odometry_file(survey_dir: Path) -> Optional[Path]:
+def rebuilt_odometry_file(survey_dir: Path, window: Window = None) -> Optional[Path]:
     """The rebuild's /Odometry .mcap, when there is exactly one."""
-    folder = rebuild_dir(survey_dir) / REBUILD_ODOMETRY
+    folder = rebuild_dir(survey_dir, window) / REBUILD_ODOMETRY
     try:
         files = mcap_lite.bag_files(folder)
     except mcap_lite.McapError:
