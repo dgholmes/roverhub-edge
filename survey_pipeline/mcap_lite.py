@@ -358,3 +358,79 @@ def write_metadata(bag_dir: Path, file_name: str, topic: str, type_name: str, co
         "  compression_format: \"\"", "  compression_mode: \"\"",
         "  relative_file_paths:", "    - {}".format(file_name), ""])
     (Path(bag_dir) / "metadata.yaml").write_text(text, encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# the bag's start: ONE definition (tail recovery, 2026-12-15)
+# --------------------------------------------------------------------------
+#
+# A window's seconds count from the bag's start, and the console turns a time
+# on the survey's axis into bag seconds with the ORIGINAL take's
+# path_t0_bag_s -- so the rebuild that cuts the window (rebuild.scan_window)
+# and the take that publishes the offset (replay.bag_clock) must agree on it
+# to the nanosecond. It is the earliest log_time of any message on any topic,
+# which is what the MCAP summary's Statistics record holds as
+# message_start_time. Never metadata.yaml's starting_time: rosbag2 can write
+# it differently, and it is not what the file holds.
+
+_FOOTER_BYTES = 9 + 20          # opcode + length + (summary_start, summary_offset_start, crc)
+START_SCAN_MESSAGES = 2000
+
+
+def statistics_start_time(path: Path) -> Optional[int]:
+    """message_start_time from the summary's Statistics record (ns), read from
+    the end of the file; None when the file has no summary, no Statistics,
+    or no messages (a recorder killed mid-survey writes no summary)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size < len(MAGIC) * 2 + _FOOTER_BYTES:
+                return None
+            handle.seek(size - len(MAGIC) - _FOOTER_BYTES)
+            tail = handle.read(_FOOTER_BYTES + len(MAGIC))
+            if tail[-len(MAGIC):] != MAGIC:
+                return None
+            opcode, length = struct.unpack_from("<BQ", tail, 0)
+            if opcode != OP_FOOTER or length != 20:
+                return None
+            (summary_start,) = struct.unpack_from("<Q", tail, 9)
+            footer_at = size - len(MAGIC) - _FOOTER_BYTES
+            if not len(MAGIC) < summary_start < footer_at:
+                return None
+            handle.seek(summary_start)
+            summary = handle.read(footer_at - summary_start)
+    except OSError:
+        return None
+    pos = 0
+    while pos + 9 <= len(summary):
+        opcode, length = struct.unpack_from("<BQ", summary, pos)
+        pos += 9
+        if pos + length > len(summary):
+            return None
+        if opcode == OP_STATISTICS and length >= 42:
+            # message_count u64, schema_count u16, channel_count u32,
+            # attachment_count u32, metadata_count u32, chunk_count u32,
+            # message_start_time u64, message_end_time u64, ...
+            (count,) = struct.unpack_from("<Q", summary, pos)
+            (start,) = struct.unpack_from("<Q", summary, pos + 26)
+            return int(start) if count > 0 else None
+        pos += length
+    return None
+
+
+def bag_start_ns(path: Path) -> Optional[int]:
+    """The bag's start (ns): the earliest log_time on any topic. The summary's
+    Statistics when the file has one, else the earliest among its first
+    START_SCAN_MESSAGES messages (rosbag2 writes in arrival order, so the
+    earliest is at the front). None for a file with no messages."""
+    start = statistics_start_time(path)
+    if start is not None:
+        return start
+    first: Optional[int] = None
+    with open(path, "rb") as handle:
+        for n, (_s, _c, message) in enumerate(Reader(handle).iter_messages()):
+            first = message.log_time if first is None else min(first, message.log_time)
+            if n + 1 >= START_SCAN_MESSAGES:
+                break
+    return first

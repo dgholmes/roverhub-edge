@@ -617,33 +617,23 @@ def _read_bag(files: Sequence[Path], odom: Optional[str] = None, legs: Optional[
     return out
 
 
-# How many lidar headers the receive lag is taken over, and how many messages
-# (any topic) the bag's start is looked for in when metadata.yaml has none.
-# Both passes stop early: a survey bag is gigabytes, and these sit at its head.
+# How many lidar headers the receive lag is taken over. The pass stops
+# early: a survey bag is gigabytes, and these sit at its head.
 LAG_SCANS = 100
-START_MESSAGES = 2000
 
 
 def bag_clock(bag_file: Path, start_ns: Optional[int] = None
               ) -> Tuple[Optional[int], Optional[int]]:
     """(the bag's start ns, the lidar's median receive-minus-header lag ns).
     The start is `start_ns` when given (a window's rebuild.json bag_start_ns,
-    exactly what the rebuild cut on), else metadata.yaml's starting_time, else
-    the earliest receive time among the bag's first START_MESSAGES messages
-    (rosbag2 writes in time order). Either is None when it cannot be told."""
+    a cache of the same value), else mcap_lite.bag_start_ns -- the ONE
+    definition rebuild.scan_window cuts windows on; never metadata.yaml's
+    starting_time. Either is None when it cannot be told."""
     bag_file = Path(bag_file)
-    if start_ns is None:
-        start_ns = _metadata_times(bag_file)[0]
     lags: List[int] = []
-    first: Optional[int] = None
     try:
         if start_ns is None:
-            with open(bag_file, "rb") as handle:
-                for n, (_s, _c, message) in enumerate(mcap_lite.make_reader(handle).iter_messages()):
-                    first = message.log_time if first is None else min(first, message.log_time)
-                    if n + 1 >= START_MESSAGES:
-                        break
-            start_ns = first
+            start_ns = mcap_lite.bag_start_ns(bag_file)
         with open(bag_file, "rb") as handle:
             stamps = array("q")
             for _s, _c, message in mcap_lite.make_reader(handle).iter_messages(topics=[LIDAR_TOPIC]):

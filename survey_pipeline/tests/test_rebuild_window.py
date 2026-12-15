@@ -351,3 +351,51 @@ def test_the_bag_clock_reads_only_the_bags_head(survey, monkeypatch):
     monkeypatch.setattr(replay.mcap_lite, "make_reader", counting)
     assert replay.bag_clock(bag_file, start_ns=full_start)[0] == full_start
     assert seen == ["/livox/lidar"] * 3
+
+
+def test_offset_and_window_cut_share_one_bag_start(survey, config_for):
+    """The console gives a window as axis_s + the ORIGINAL take's
+    path_t0_bag_s; the rebuild cuts it from the bag's start. Both use ONE
+    definition (the earliest message, the summary's Statistics) -- never
+    metadata.yaml's starting_time, here written a second early and wrong."""
+    from bagkit import add_statistics
+    from survey_pipeline import mcap_lite, replay
+    from survey_pipeline.pipeline import run_process
+    sdir, _ = survey
+    bag_dir, bag_file = sources.find_lidar_bag(sdir)
+    lidar = []                                   # (log_time, header) of every scan
+    first_log = None
+    with open(bag_file, "rb") as handle:
+        for _s, channel, message in mcap_lite.Reader(handle).iter_messages():
+            first_log = message.log_time if first_log is None else min(first_log, message.log_time)
+            if channel.topic == "/livox/lidar":
+                lidar.append((message.log_time, legs_check.header_stamp(message.data[:16])))
+    add_statistics(bag_file, first_log)
+    meta = bag_dir / "metadata.yaml"
+    text = meta.read_text() if meta.exists() else "rosbag2_bagfile_information:\n"
+    meta.write_text(text + "  starting_time:\n    nanoseconds_since_epoch: {}\n"
+                    .format(first_log - 1_000_000_000))
+    assert replay._metadata_times(bag_file)[0] == first_log - 1_000_000_000   # the decoy is read
+    assert mcap_lite.statistics_start_time(bag_file) == first_log
+    assert replay.bag_clock(bag_file)[0] == rebuild.window_scans(bag_file, None)[1] == first_log
+
+    with FakeBackend() as backend:
+        result = run_process(sdir, PARAMS, config_for(backend.url), None)
+        original = backend.surveys["takes"][("srv-test", "original")]
+    assert result.error is None, result.error
+    offset = original["path_t0_bag_s"]
+    paths = json.loads(backend.surveys["files"][("srv-test", "original")]["paths.json"])
+    axis_zero_ns = None
+    with open(bag_file, "rb") as handle:
+        for _s, channel, message in mcap_lite.Reader(handle).iter_messages(topics=["/Odometry"]):
+            stamp = legs_check.header_stamp(message.data[:16])
+            axis_zero_ns = stamp if axis_zero_ns is None else min(axis_zero_ns, stamp)
+    assert paths["take"][0][0] == 0.0
+    # Pick a scan well inside the bag; its time on the survey's axis, given the
+    # console's way, must start the window exactly at that scan.
+    k = len(lidar) // 2
+    axis_s = (lidar[k][1] - axis_zero_ns) / 1e9
+    start_bag = axis_s + offset - 0.002            # 2 ms of rounding room; scans are 100 ms apart
+    scans, start, _ = rebuild.scan_window(bag_file, (start_bag, None))
+    assert start == first_log
+    assert scans == len(lidar) - k

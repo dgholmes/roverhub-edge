@@ -561,9 +561,8 @@ def _finite(value: float) -> bool:
 
 def window_scans(bag_file: Path, window: Window) -> Tuple[int, Optional[int]]:
     """(/livox/lidar scans the window plays, the bag's start in ns), by reading
-    the file. The bag starts at its earliest message on ANY topic, as
-    `ros2 bag play --start-offset` counts (rosbag2 adds the offset to the
-    bag's starting_time); a scan is in the window by its receive time
+    the file. The bag starts at its earliest message on ANY topic
+    (mcap_lite.bag_start_ns, the one definition); a scan is in the window by its receive time
     (log_time), which is what the player schedules on. Blocking: call it in a
     thread."""
     scans, first, _cutoff = scan_window(bag_file, window)
@@ -582,12 +581,13 @@ def scan_window(bag_file: Path, window: Window) -> Tuple[int, Optional[int], Opt
     pose of a scan inside the window is stamped later. None without an end, or
     when no scan lies past it (or its header cannot be read). Blocking."""
     times: List[Tuple[int, bytes]] = []
-    first: Optional[int] = None
+    # The bag's start has ONE definition (mcap_lite.bag_start_ns), shared with
+    # the original take's path_t0_bag_s, so a window the console gives in bag
+    # seconds is cut where the console meant.
+    first = mcap_lite.bag_start_ns(bag_file)
     with open(bag_file, "rb") as handle:
-        for _schema, channel, message in mcap_lite.Reader(handle).iter_messages():
-            first = message.log_time if first is None else min(first, message.log_time)
-            if channel.topic == LIDAR_TOPIC:
-                times.append((message.log_time, message.data[:16]))
+        for _schema, _channel, message in mcap_lite.Reader(handle).iter_messages(topics=[LIDAR_TOPIC]):
+            times.append((message.log_time, message.data[:16]))
     if first is None or window is None:
         return len(times), first, None
     lo = first + int(round(float(window[0] or 0.0) * 1e9))
