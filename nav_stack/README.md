@@ -37,7 +37,10 @@ cloud.
                             map_server + Nav2 ────┴──▶ /cmd_vel
 ```
 
-`odom_tf` is the **only** reader of `/foot_odom/data`. The robot writes it
+`odom_tf` is the **only** reader of `/foot_odom/data` in this stack (the one
+other is the bridge's live survey map, `robot_bridge/survey_map.py`, which
+reads it best-effort for the survey's health check, 0.0.56, while a survey
+holds the lidar and Nav2 is not running). The robot writes it
 BEST_EFFORT and on its own clock; Nav2's odometry subscribers are RELIABLE and
 never match it. Until 2026-11-10 `controller_server` listened on an `/odom`
 nobody published and `bt_navigator` / `velocity_smoother` on that unmatchable

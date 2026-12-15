@@ -152,7 +152,7 @@ nav stack runs. A count of 2 is the fault: only the query's own topics.
   | Shown | Means | Do |
   |---|---|---|
   | Tracking broke: stop and save now | The path ran away (`legs_check.find_break`'s rule live: > 8 m/s for 5 s). Latched | Stop & save: the rebuild keeps the survey up to 10 s before the break. Survey the rest as a new survey |
-  | Height drifting X m | The floor at a spot walked ≥ 60 s before reads ≥ 0.5 m off (along gravity-up, robot height removed). Latched at its worst | Under 1.5 m: finish this area, save, survey the rest anew. From 1.5 m: stop and save now |
+  | Height drifting X m | The floor at a spot walked ≥ 60 s before reads ≥ 0.5 m off (along gravity-up, robot height removed) for 15 revisit samples in a row. Latched at its worst | Under 1.5 m: finish this area, save, survey the rest anew. From 1.5 m: stop and save now |
   | The lidar slipped X m | FAST-LIO2 against the leg odometry (`/foot_odom/data`), `legs_check.compare`'s 2 s rule, in the last 2 min | Walk slowly past features; if it repeats, save |
   | The floor reads X m above/below where you started | ≥ 2 m from the start floor, no revisit needed | If no stairs or ramp: finish the area and save |
   | Distances drifting X % | A 30 s window, lidar against legs (`legs_check`'s drift rule) | Walk past features |

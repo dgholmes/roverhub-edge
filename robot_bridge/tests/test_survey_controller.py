@@ -498,6 +498,33 @@ async def test_the_last_health_is_kept_after_stop(rig):
     assert r.published[-1].health.reason == "height_drift"
 
 
+async def test_a_shared_older_than_0056_still_ticks_and_stops_at_the_time_limit(rig):
+    # A device whose shared/ has no SurveyHealth and no SurveyStatus.health.
+    from types import SimpleNamespace
+
+    from pydantic import create_model
+    fields = {k: (f.annotation, f) for k, f in schema.SurveyStatus.model_fields.items() if k != "health"}
+    old_status = create_model("SurveyStatus", **fields)
+    old = SimpleNamespace(**{k: getattr(schema, k) for k in dir(schema) if not k.startswith("_")})
+    del old.SurveyHealth
+    old.SurveyStatus = old_status
+    r = rig(max_duration_s=600.0)
+    r.c._schema = old
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    r.procs[0].say({"stats": {"covered_m2": 3.0, "health_clock_s": 1.0, "health": {"level": "ok"}}})
+    for _ in range(50):
+        await asyncio.sleep(0.005)
+        if r.c.status.covered_m2 == 3.0:
+            break
+    r.clock.t += 2.0
+    r.c._tick()
+    assert r.published[-1].covered_m2 == 3.0 and not hasattr(r.published[-1], "health")
+    r.clock.t += 601.0
+    r.c._tick()
+    await settle(r.c, "done")
+
+
 async def test_the_survey_records_without_a_live_map_child(rig):
     r = rig(spawn=False)
     await r.c.start(start_params())

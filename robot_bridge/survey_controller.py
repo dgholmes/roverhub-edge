@@ -1745,7 +1745,7 @@ class SurveyController:
 
     def _health_tick(self) -> None:
         """No health for HEALTH_STALE_S: "unknown", not the last "ok"."""
-        health = self._status.health
+        health = getattr(self._status, "health", None)       # None too on a shared/ older than 0.0.56
         if health is None or health.level == "broken" or self._health_at is None:
             return
         if self._clock() - self._health_at <= HEALTH_STALE_S or health.reason == "stale":
@@ -1775,7 +1775,10 @@ class SurveyController:
             return
         if self.state != "recording":
             return
-        self._health_tick()
+        try:
+            self._health_tick()
+        except Exception:  # noqa: BLE001 -- the health check must never cost the time limit or the disk guard
+            logger.exception("survey: the health tick failed")
         outputs = outputs_in(self.survey_dir(self._status.survey_id))
         self._set(bag_mb=dir_size_mb(outputs.lidar_bag, outputs.camera_bag))
         if self._stop_requested is not None:

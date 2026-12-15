@@ -47,7 +47,8 @@ are not judged at all (`levelled` False).
                    both give a spot the same height every time it is walked,
                    and only drift does not. Latched at its worst: the parts
                    mapped before and after it do not line up, whatever comes
-                   next. Plus a coarse fallback with no revisit: the floor
+                   next -- once it has held for HEIGHT_PERSIST samples, so a
+                   floor-tracker glitch is not latched. Plus a coarse fallback with no revisit: the floor
                    HEIGHT_CHANGE_WARN_M from where the survey began.
 
 Times are seconds since `origin` (the child's start); the controller moves
@@ -94,6 +95,11 @@ REVISIT_MIN_AGE_S = 60.0
 # Revisit differences (and floor heights) are the median of this many
 # one-second samples, so one bad pose or floor reading moves nothing.
 HEIGHT_SMOOTH = 5
+# Height drift is latched only after this many revisit samples in a row (one a
+# second while walking ground walked before) at HEIGHT_WARN_M or more. Real
+# drift only grows, so it passes; a floor-tracker glitch (a table top taken for
+# the floor for ~10 s) does not.
+HEIGHT_PERSIST = 15
 # The floor at a revisited spot this far off is drift worth stopping for. The
 # floor estimate is good to a few cm (survey_map.FloorTracker, 2.5 cm bins);
 # at 0.5 m the map holds two floors there, and the planning grid's floor
@@ -174,7 +180,9 @@ class SurveyHealthMonitor:
         self._floor_start: List[float] = []
         self._floor_recent: Deque[float] = deque(maxlen=HEIGHT_SMOOTH)
         self._revisits: Deque[Tuple[float, float]] = deque(maxlen=HEIGHT_SMOOTH)
-        self._height_drift: Optional[float] = None
+        self._height_drift: Optional[float] = None     # latched (HEIGHT_PERSIST)
+        self._height_now: Optional[float] = None
+        self._height_over = 0
         self._height_drift_at: Optional[float] = None
         self._height_measured = False
 
@@ -269,10 +277,11 @@ class SurveyHealthMonitor:
     def _height(self, t: float, p: Tuple[float, float, float], lidar_height_m: Optional[float]) -> None:
         if lidar_height_m is not None:
             self._height_measured = True
-        floor = p[2] - (DEFAULT_LIDAR_HEIGHT_M if lidar_height_m is None else lidar_height_m)
+        raw = p[2] - (DEFAULT_LIDAR_HEIGHT_M if lidar_height_m is None else lidar_height_m)
         if len(self._floor_start) < HEIGHT_SMOOTH:
-            self._floor_start.append(floor)
-        self._floor_recent.append(floor)
+            self._floor_start.append(raw)
+        self._floor_recent.append(raw)
+        floor = _median(self._floor_recent)
         cell = (math.floor(p[0] / REVISIT_CELL_M), math.floor(p[1] / REVISIT_CELL_M))
         first = self._cells.get(cell)
         if first is None:
@@ -284,7 +293,10 @@ class SurveyHealthMonitor:
         if len(self._revisits) < 3:
             return
         now = _median([d for _t, d in self._revisits])
-        if self._height_drift is None or abs(now) > abs(self._height_drift):
+        self._height_now = now
+        self._height_over = self._height_over + 1 if abs(now) >= HEIGHT_WARN_M else 0
+        if self._height_over >= HEIGHT_PERSIST and (
+                self._height_drift is None or abs(now) > abs(self._height_drift)):
             self._height_drift, self._height_drift_at = now, t
 
     # -- the windows (legs_check.compare, a window at a time) --
@@ -384,8 +396,8 @@ class SurveyHealthMonitor:
             if self._height_drift is not None:
                 out["height_drift_m"] = _r(self._height_drift)
                 out["height_drift_at_s"] = _r(max(self._height_drift_at - o, 0.0), 1)
-            elif self._revisits:
-                out["height_drift_m"] = _r(_median([d for _t, d in self._revisits]))
+            elif self._height_now is not None:
+                out["height_drift_m"] = _r(self._height_now)
         if self.broken:
             at = self._broke_at(legs_checked or bool(self._slips))
             out["broke_at_s"] = _r(at - o, 1)

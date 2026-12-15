@@ -80,9 +80,11 @@ class Walk:
     `lidar(t, true) -> (x, y, z, yaw)` what FAST-LIO2 says (default: the
     truth); legs in their own frame (offset, turned 0.7 rad, LEG_SCALE short)."""
 
-    def __init__(self, monitor, path, lidar=None, legs=True, origin=1000.0):
+    def __init__(self, monitor, path, lidar=None, legs=True, origin=1000.0, floor_tracker=None):
         self.m = monitor
         self.path = path
+        # The live map's FloorTracker: the sensor's height above the floor it reports.
+        self.floor_tracker = floor_tracker or (lambda t, true: HEIGHT)
         self.lidar = lidar or (lambda t, p: p)
         self.legs = legs
         self.origin = origin
@@ -106,7 +108,7 @@ class Walk:
                 self.m.add_legs(now, (lx, ly, 0.1), _quat_yaw(yaw + 0.7))
             if step % int(LEGS_HZ / LIDAR_HZ) == 0:
                 p, q = lidar_pose(*self.lidar(self.t, true))
-                self.m.add_lidar(now, p, q, HEIGHT)
+                self.m.add_lidar(now, p, q, self.floor_tracker(self.t, true))
             if self.t >= next_report:
                 next_report += report_every
                 reports.append(self.m.report(now))
@@ -331,6 +333,36 @@ def test_a_ramp_is_not_drift():
     h = _valid(m.report(1200.0))
     assert h.level in ("ok", "warning") and h.reason != "height_drift"
     assert abs(h.height_drift_m) < 0.15
+
+
+def test_standing_up_and_lying_down_is_not_drift():
+    # The sensor rides 0.45 m up walking and 0.59 m standing (2026-11-11); the
+    # floor tracker follows it, so the floor under the robot does not move.
+    def height(t):
+        return HEIGHT + (0.14 if int(t // 20) % 2 else 0.0)
+
+    base = square_loop()
+
+    def path(t):
+        x, y, _z, yaw = base(t)
+        return (x, y, height(t), yaw)
+    m = monitor()
+    Walk(m, path, floor_tracker=lambda t, true: height(t)).run_to(240)
+    h = _valid(m.report(1240.0))
+    assert h.level == "ok"
+    assert abs(h.height_drift_m) < 0.05
+
+
+def test_a_floor_tracker_glitch_is_not_latched_as_drift():
+    # For 10 s the tracker takes a table top for the floor (1.0 m under the
+    # sensor, not 0.45) while the robot walks ground it walked before.
+    def tracker(t, true):
+        return 1.0 if 150 <= t < 160 else HEIGHT
+    m = monitor()
+    walk = Walk(m, square_loop(), floor_tracker=tracker)
+    walk.run_to(240)
+    h = _valid(m.report(1240.0))
+    assert h.level == "ok" and h.reason is None
 
 
 def drifting_up(rate_m_per_s, start_s=0.0):
