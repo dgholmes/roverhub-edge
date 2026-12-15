@@ -214,8 +214,10 @@ def _check_legs(inputs: "Inputs", record: Optional[dict], state: dict,
     if legs:
         if inputs.source == sources.REBUILT:
             name = legs.get("file") if record.get("used") == sources.REBUILT else None
-        else:
+        elif inputs.source == sources.LIVE:
             name = "legs-live.json" if legs.get("live") else None
+        else:
+            name = None     # the loop-closed path: checked here, against its own poses
         if name:
             data = legs_check.load(sources.rebuild_dir(inputs.dir) / name)
     if data is None and state.get("legs") and out.is_file():
@@ -240,7 +242,9 @@ def _check_legs(inputs: "Inputs", record: Optional[dict], state: dict,
     already = (inputs.source == sources.LIVE and (record or {}).get("used") == sources.LIVE
                and (record or {}).get("legs_warning"))
     if not already:
-        what = "the rebuilt map's path" if inputs.source == sources.REBUILT else "the map's path"
+        what = {sources.REBUILT: "the rebuilt map's path",
+                sources.LOOPCLOSED: "the loop-closed map's path"}.get(inputs.source,
+                                                                      "the map's path")
         warning = legs_check.describe(check, what)
         if warning:
             result.warnings.append(warning)
@@ -336,6 +340,14 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
             # THE BREAK (rebuild.py): the map is the recording up to it.
             result.details["cut"] = record["cut"]
             result.warnings.append(legs_check.describe_break(record["cut"], kept=True))
+    if inputs.source == sources.LOOPCLOSED:
+        loops = sources.read_loop_record(survey_dir) or {}
+        result.details["loop_closure"] = {k: loops.get(k) for k in (
+            "why", "base", "loops", "correction", "height_mismatch", "residuals") if k in loops}
+        if (loops.get("base") or {}).get("cut"):
+            # Closed on a rebuild that stopped short of a break: so is this map.
+            result.details["cut"] = loops["base"]["cut"]
+            result.warnings.append(legs_check.describe_break(loops["base"]["cut"], kept=True))
 
     # 2. the path walked
     progress(STAGE_TRACK)
@@ -346,9 +358,10 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         if inputs.source == sources.LIVE:
             raise PipelineError("the recording has no path from FAST-LIO2 (fewer than two "
                                 "/Odometry messages): was FAST-LIO2 running during the survey?")
-        raise PipelineError("the rebuilt path has fewer than two poses ({}); run `python -m "
+        raise PipelineError("the {} path has fewer than two poses ({}); run `python -m "
                             "survey_pipeline process {} --no-rebuild` to use the live one".format(
-                                inputs.odometry_file, survey_dir))
+                                "loop-closed" if inputs.source == sources.LOOPCLOSED
+                                else "rebuilt", inputs.odometry_file, survey_dir))
     _compare_paths(inputs, traj, sb)
     track_path = work / "track.csv"
     if not (state.get("track") and track_path.is_file()):

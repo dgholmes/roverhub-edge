@@ -9,6 +9,15 @@ moved) of pipeline.py:
             <survey>/pipeline/rebuild/odometry/, from FAST-LIO2 re-run on
             the same bag after the recorders stopped (rebuild.py).
 
+and a third, used ONLY when asked for by name (`process --source loopclosed`):
+
+  loopclosed  <survey>/pipeline/loopclosed/map.pcd and its /Odometry in
+            pipeline/loopclosed/odometry/: the live or rebuilt path with its
+            drift taken out by loop closure (loop_closure.py, `loop-close`),
+            and the map redrawn from the bag along it. Never the default
+            (yet): asked for and not there, or refused, is an error, never a
+            quiet fallback.
+
 `rebuild.json` beside them says which one to use: `"used": "rebuild"` only
 when the rebuild kept up with the bag. Anything else -- no record, the
 rebuild turned off, fell behind, failed, or its files gone -- is the live
@@ -36,6 +45,10 @@ REBUILD_MAP = "map.pcd"
 REBUILD_ODOMETRY = "odometry"
 LIVE = "live"
 REBUILT = "rebuild"
+LOOPCLOSED = "loopclosed"
+LOOP_RECORD = "loopclosed.json"
+LOOPCLOSED_MAP = "map.pcd"
+LOOPCLOSED_ODOMETRY = "odometry"
 
 
 def work_dir(survey_dir: Path) -> Path:
@@ -65,6 +78,58 @@ def write_record(survey_dir: Path, record: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def loopclosed_dir(survey_dir: Path) -> Path:
+    return work_dir(survey_dir) / LOOPCLOSED
+
+
+def loop_record_path(survey_dir: Path) -> Path:
+    return loopclosed_dir(survey_dir) / LOOP_RECORD
+
+
+def read_loop_record(survey_dir: Path) -> Optional[dict]:
+    """pipeline/loopclosed/loopclosed.json, or None (none, or unreadable)."""
+    try:
+        data = json.loads(loop_record_path(survey_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_loop_record(survey_dir: Path, record: dict) -> None:
+    path = loop_record_path(survey_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def loopclosed_odometry_file(survey_dir: Path) -> Optional[Path]:
+    """The loop-closed /Odometry .mcap, when there is exactly one."""
+    try:
+        files = mcap_lite.bag_files(loopclosed_dir(survey_dir) / LOOPCLOSED_ODOMETRY)
+    except mcap_lite.McapError:
+        return None
+    return files[0] if len(files) == 1 else None
+
+
+def _choose_loopclosed(survey_dir: Path) -> "Sources":
+    """The loop-closed map and path, or a PipelineError saying why not."""
+    record = read_loop_record(survey_dir)
+    if record is None:
+        raise PipelineError("there is no loop-closed map of {}: run `python -m survey_pipeline "
+                            "loop-close {}` first".format(survey_dir.name, survey_dir))
+    if record.get("used") != LOOPCLOSED:
+        raise PipelineError("the loop closure of {} was refused: {}".format(
+            survey_dir.name, record.get("why") or "no reason recorded"))
+    rmap = loopclosed_dir(survey_dir) / str(record.get("map") or LOOPCLOSED_MAP)
+    odom = loopclosed_odometry_file(survey_dir)
+    if not rmap.is_file() or rmap.stat().st_size == 0 or odom is None:
+        raise PipelineError("the loop-closed map or path of {} is missing: run `python -m "
+                            "survey_pipeline loop-close {} --fresh`".format(survey_dir.name,
+                                                                            survey_dir))
+    return Sources(LOOPCLOSED, rmap, odom, str(record.get("why") or "loops closed"))
 
 
 def find_lidar_bag(survey_dir: Path) -> Tuple[Path, Path]:
@@ -129,7 +194,8 @@ def rebuilt_odometry_file(survey_dir: Path) -> Optional[Path]:
 
 @dataclass(frozen=True)
 class Sources:
-    """What steps 2-4 read. `source` is "rebuild" or "live"; `why` in plain words."""
+    """What steps 2-4 read. `source` is "rebuild", "live" or "loopclosed";
+    `why` in plain words."""
     source: str
     map_file: Path
     odometry_file: Path
@@ -139,8 +205,11 @@ class Sources:
 def choose(survey_dir: Path, bag_file: Path, prefer: Optional[str] = None) -> Sources:
     """The rebuild's map and path when rebuild.json says the rebuild kept up
     and both files are there; else the live ones. `prefer="live"` forces the
-    live ones (the CLI's --no-rebuild)."""
+    live ones (the CLI's --no-rebuild); `prefer="loopclosed"` the loop-closed
+    ones, or a PipelineError -- the only way they are ever used."""
     survey_dir = Path(survey_dir)
+    if prefer == LOOPCLOSED:
+        return _choose_loopclosed(survey_dir)
     record = read_record(survey_dir)
     if prefer == LIVE:
         why = "the live map was asked for"

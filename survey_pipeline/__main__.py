@@ -3,6 +3,8 @@
     python -m survey_pipeline process ~/surveys/<id> [--name "Office"] [--floor 0]
                                                      [--map-id MAP] [--fresh] [--no-rebuild]
     python -m survey_pipeline rebuild ~/surveys/<id> [--rate 1.0] [--fresh] [--stop]
+    python -m survey_pipeline loop-close ~/surveys/<id> [--fresh] [--min-gap 15] [--radius 3]
+    python -m survey_pipeline process ~/surveys/<id> --source loopclosed [...]
     python -m survey_pipeline find-moving <id> --map-id MAP [--floor 0] [--sensitivity 0.5]
     python -m survey_pipeline retention [--dry-run]
     python -m survey_pipeline save-map ~/surveys/<id>/map.pcd
@@ -24,6 +26,13 @@ console's Stop & save does, unless that was already done for this bag
 (pipeline/rebuild/rebuild.json) or --no-rebuild says to use the live map.
 `rebuild` does only that step; `rebuild --stop` stops what a rebuild of that
 survey left running.
+
+`loop-close` takes FAST-LIO2's drift out of the survey's path where the walk
+came back through the same place, and redraws the map along the corrected
+path (loop_closure.py; edge guide 29). It needs small_gicp and gtsam
+(survey_pipeline/requirements-loopclose.txt), which the robot does not have:
+run it on a laptop or server with a copy of the survey folder. Nothing uses
+its result unless `process --source loopclosed` asks for it.
 
 From roverhub-edge/ (or with it on PYTHONPATH), with the bridge's venv python.
 The cloud address, device key, site and robot come from the environment, then
@@ -246,6 +255,27 @@ def _replay_files_in(args, config: PipelineConfig, notes: List[str]):
     return survey_id, files
 
 
+def _loop_close(args) -> int:
+    """`loop-close`: the record on stdout; 0 when loops were closed, 1 with
+    "FAILED: why" when refused or impossible."""
+    from .common import PipelineError
+    from .loop_closure import Options, loop_close
+
+    overrides = {key: value for key, value in (
+        ("min_gap_m", args.min_gap), ("radius_m", args.radius), ("keyframe_m", args.keyframe),
+        ("max_height_change_m", args.max_height_change)) if value is not None}
+    try:
+        record = loop_close(args.survey_dir.expanduser(), Options(**overrides), fresh=args.fresh)
+    except PipelineError as error:
+        print("FAILED: {}".format(error), file=sys.stderr)
+        return 1
+    print(json.dumps({k: v for k, v in record.items() if k != "loop_list"}, indent=2, default=str))
+    if record.get("used") != "loopclosed":
+        print("FAILED: {}".format(record.get("why")), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["_child"]:
@@ -267,6 +297,18 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--no-rebuild", action="store_true",
                    help="use the map and path FAST-LIO2 made live during the survey, not a "
                         "rebuild from the recording")
+    p.add_argument("--source", choices=["loopclosed"],
+                   help="use the loop-closed map and path (made by `loop-close` first)")
+    lc = sub.add_parser("loop-close", help="take the drift out of a survey's path by loop "
+                                           "closure and redraw its map (needs small_gicp, gtsam)")
+    lc.add_argument("survey_dir", type=Path)
+    lc.add_argument("--fresh", action="store_true", help="redo it even if it was done already")
+    lc.add_argument("--min-gap", type=float, help="metres of walking between two visits of a "
+                                                  "place before they count as a revisit (15)")
+    lc.add_argument("--radius", type=float, help="levelled distance (m) to try a revisit (3)")
+    lc.add_argument("--keyframe", type=float, help="a keyframe every this many metres (1)")
+    lc.add_argument("--max-height-change", type=float,
+                    help="a revisit moving height more than this (m) is another floor (3)")
     b = sub.add_parser("rebuild", help="rebuild the map from the recording (FAST-LIO2 on the bag)")
     b.add_argument("survey_dir", type=Path)
     b.add_argument("--rate", type=float, help="ros2 bag play --rate (default SURVEY_REBUILD_RATE, 1.0)")
@@ -302,8 +344,13 @@ def main(argv: Optional[list] = None) -> int:
     if args.command == "replay-files":
         return _replay_files(args, config)
 
+    if args.command == "loop-close":
+        return _loop_close(args)
+
     if args.command == "process":
         from .pipeline import run_process
+        if args.source and args.no_rebuild:
+            parser.error("--source and --no-rebuild do not go together")
         survey_dir = args.survey_dir.expanduser()
         params = _params_from_dir(survey_dir)
         params.setdefault("survey_id", survey_dir.name)
@@ -312,10 +359,10 @@ def main(argv: Optional[list] = None) -> int:
                            ("floor_index", args.floor), ("map_id", args.map_id)):
             if value is not None:
                 params[key] = value
-        if not args.no_rebuild and config.rebuild.enabled:
+        if not args.no_rebuild and not args.source and config.rebuild.enabled:
             _rebuild(survey_dir, params, config, args.fresh)
         result = run_process(survey_dir, params, config, _print_progress, fresh=args.fresh,
-                             source="live" if args.no_rebuild else None)
+                             source="live" if args.no_rebuild else args.source)
     elif args.command == "find-moving":
         from .pipeline import run_find_moving
         if not 0.0 <= args.sensitivity <= 1.0:
