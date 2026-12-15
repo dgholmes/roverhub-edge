@@ -213,6 +213,10 @@ class ConnectionManager:
         # publish is cheap; main refreshes it every 10 s.
         self.network_source: Optional[Callable[[], Optional[dict]]] = None
         self.disk_free_gb: Optional[float] = None
+        # Whether the survey queue processes waiting recordings by itself
+        # (0.0.57), set by main from survey_queue.QueueSetting. None: no
+        # queue on this bridge (no survey controller), "say nothing".
+        self.survey_queue_auto: Optional[bool] = None
         # Whether the current run of unreadable-socket registrations has been
         # warned about: main republishes the registration every heartbeat, so
         # warn once per failure, and again only after a success in between.
@@ -438,6 +442,10 @@ class ConnectionManager:
             # ignores both.
             "recordings": list(self.recordings),
             "disk_free_gb": self.disk_free_gb,
+            # Whether waiting survey recordings are processed by themselves
+            # (0.0.57). Sent only when this bridge has a queue, so an older
+            # backend whose registration model forbids extras never sees it.
+            **({"survey_queue_auto": self.survey_queue_auto} if self.survey_queue_auto is not None else {}),
             # Whether nav is localised on its map now (0.0.29): the console's
             # "robot placed" row. An older backend ignores it.
             "nav_localised": self.nav_localised if self._config.nav_enabled else None,

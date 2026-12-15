@@ -1067,3 +1067,19 @@ def test_broker_local_addr_is_none_when_not_connected(make_config):
     fake2 = _FakeMqttClient()
     fake2.socket = lambda: None
     assert ConnectionManager(make_config(), lambda: fake2).broker_local_addr() is None
+
+
+def test_registration_carries_survey_queue_auto_only_when_set(make_config):
+    """0.0.57: a bridge with a survey queue says whether it processes by
+    itself; one without (no survey controller) leaves the key out."""
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    assert "survey_queue_auto" not in json.loads(fake.published[0][1])
+    manager.survey_queue_auto = False
+    manager.publish_registration("quad")
+    payload = json.loads(fake.published[1][1])
+    assert payload["survey_queue_auto"] is False
+    assert BridgeRegistration.model_validate(payload).survey_queue_auto is False

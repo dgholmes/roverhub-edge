@@ -369,6 +369,25 @@ async def test_a_pass_copies_newest_first_and_skips_the_active_and_running(tmp_p
     assert not (tmp_path / "cli" / retention.COPIED_FILE).exists()
 
 
+async def test_busy_is_true_only_while_a_file_is_being_copied(tmp_path, monkeypatch):
+    """The survey queue waits on `busy` before its next recording (spec 6.4)."""
+    server = FakeServer()
+    make_survey(tmp_path, "one", started="2026-12-01T00:00:00+00:00")
+    up = uploader(server, tmp_path)
+    seen = []
+    real_run = ru.SurveyUpload.run
+
+    def spy_run(job):
+        seen.append(up.busy)
+        return real_run(job)
+
+    monkeypatch.setattr(ru.SurveyUpload, "run", spy_run)
+    assert up.busy is False
+    await up.pass_once(asyncio.Event())
+    assert seen == [True]
+    assert up.busy is False
+
+
 async def test_paused_uploads_nothing_then_goes_on_when_unpaused(tmp_path):
     server = FakeServer()
     make_survey(tmp_path)

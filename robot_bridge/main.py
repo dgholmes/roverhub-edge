@@ -75,8 +75,9 @@ from stairs_nav2 import build_nav2_stairs, choose_stairs
 from stairs_wiring import LatestImu, build_stairs_controller, local_scan_source, make_odometry, resolve_switch_floor
 from voice_lines import VoiceLines
 from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
-from recordings import RecordingsWatcher
+from recordings import RecordingsWatcher, disk_free_gb
 from survey_controller import build_survey_controller
+from survey_queue import PAUSED_BY_RESTART, QueueRunner, QueueSetting, QueueStore, bag_bytes, disk_short
 from state_machine import DriveGait
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
@@ -451,6 +452,59 @@ def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[
         # RunEvent.robot_id (0.0.46): a run's parts may run on different robots.
         robot_id=getattr(config, "robot_id", None),
     )
+
+
+def survey_queue_state_dir(config: BridgeConfig) -> Path:
+    """BRIDGE_STATE_DIR, or the bridge's default state directory: where the
+    queue's auto setting is kept (survey-queue.json)."""
+    from bridge_state import default_state_dir
+
+    return Path(config.bridge_state_dir) if config.bridge_state_dir else default_state_dir()
+
+
+def make_survey_queue_blockers(
+    *, active_run: Callable[[], bool], walking: Callable[[], bool],
+    battery: Callable[[], Optional[float]], min_battery_pct: float,
+    uploading: Callable[[], bool], store: QueueStore, min_free_gb: float,
+    disk_free: Callable[[Path], float] = disk_free_gb,
+) -> Callable[[], Optional[str]]:
+    """What holds the survey queue back (spec 6.4), as the first reason that
+    applies: "mission" (a mission run is active), "walking" (a nav goal is
+    active) -- processing never competes with a walk the robot does for
+    someone, the uploader's rule -- "disk" (less free than
+    SURVEY_MIN_FREE_GB plus 10 % of the next recording's bag), "uploading"
+    (a recording is being copied to the server: the copy finishes between
+    items), then "battery" (under SAFETY_MIN_BATTERY_PCT, a missing reading
+    counted as under; nothing when that is 0, safety_manager's no-gate
+    opt-out, or a gRPC-only host would never process).
+
+    "battery" is LAST on purpose: QueueRunner lets a Process now ignore a
+    low battery, and it can only do that safely when a "battery" answer
+    means nothing else applies. The callables are read late, because the
+    executor and nav may be built after this or not at all."""
+
+    def blockers() -> Optional[str]:
+        if active_run():
+            return "mission"
+        if walking():
+            return "walking"
+        waiting = store.waiting()
+        if waiting:
+            try:
+                free: Optional[float] = float(disk_free(store.root))
+            except (OSError, ValueError, TypeError):
+                free = None
+            if disk_short(free, min_free_gb, bag_bytes(store.root / waiting[0].survey_id)):
+                return "disk"
+        if uploading():
+            return "uploading"
+        if min_battery_pct > 0:
+            level = battery()
+            if level is None or level < min_battery_pct:
+                return "battery"
+        return None
+
+    return blockers
 
 
 def build_run_tracer(config: BridgeConfig, nav_link: Optional[NavLink], nav: Optional[NavGoalController],
@@ -1231,8 +1285,29 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                 recordings_watcher.poke()
             if recording_uploader is not None and status.state in ("done", "failed"):
                 recording_uploader.poke()
+            # A run ended (or a taken-over one finished stopping): the queue
+            # looks again now rather than at its next poll.
+            if survey_queue[0] is not None and status.state in ("done", "failed", "discarded", "idle"):
+                survey_queue[0].poke()
 
     survey_root = Path(config.survey_root) if config.survey_root else Path.home() / "surveys"
+
+    # The processing queue (survey_queue.py, 0.0.57, spec 6.4): one file per
+    # waiting recording under the survey root, and whether this bridge
+    # processes them by itself (SURVEY_QUEUE_AUTO, then SET_SURVEY_QUEUE,
+    # kept in BRIDGE_STATE_DIR). The runner needs the mission executor and
+    # nav, built further down, so it lands in survey_queue[0] just before
+    # survey.recover(); until then a run the last bridge left half done
+    # pauses auto through the setting directly.
+    survey_queue_store = QueueStore(survey_root)
+    survey_queue_setting = QueueSetting(survey_queue_state_dir(config), config.survey_queue_auto)
+    survey_queue: list = [None]
+
+    def on_interrupted_survey_run(survey_id: str) -> None:
+        if survey_queue[0] is not None:
+            survey_queue[0].on_interrupted_run(survey_id)
+        else:
+            survey_queue_setting.set(False, PAUSED_BY_RESTART)
 
     def recording_upload_paused() -> bool:
         return (survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)
@@ -1241,7 +1316,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         config, survey_root, recording_upload_paused,
         lambda: survey.active_survey_id() if survey is not None else None)
     survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map,
-                                     recording_fetcher=recording_fetcher)
+                                     recording_fetcher=recording_fetcher, queue=survey_queue_store,
+                                     on_interrupted_run=on_interrupted_survey_run)
     if survey is None:
         recording_uploader = None
     safety.survey_source = lambda: survey is not None and survey.lidar_held
@@ -1250,6 +1326,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         connection.recordings = kept
         connection.disk_free_gb = disk_free_gb
         publish_registration()
+        # A recording appeared, went or changed state: the queue looks again.
+        if survey_queue[0] is not None:
+            survey_queue[0].poke()
 
     if survey is not None:
         recordings_watcher = RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings)
@@ -1921,7 +2000,28 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # ended -- recorders stopped, recording kept, nav given its lidar back --
     # and published `failed`; with none, `idle` once (survey_controller).
     if survey is not None:
+        # The queue runner (survey_queue.py), now that the executor and nav
+        # exist: built before recover(), whose interrupted-run hook pauses
+        # auto through it.
+        def on_survey_queue_change() -> None:
+            connection.survey_queue_auto = survey_queue_setting.auto
+            if recordings_watcher is not None:
+                recordings_watcher.poke()
+            publish_registration()
+
+        survey_queue[0] = QueueRunner(
+            survey, survey_queue_store, survey_queue_setting,
+            make_survey_queue_blockers(
+                active_run=lambda: executor is not None and executor.active_run is not None,
+                walking=lambda: nav is not None and nav.active,
+                battery=latest_battery.read, min_battery_pct=config.safety_min_battery_pct,
+                uploading=lambda: recording_uploader is not None and recording_uploader.busy,
+                store=survey_queue_store, min_free_gb=config.survey_min_free_gb),
+            idle_s=config.survey_queue_idle_s, on_change=on_survey_queue_change)
+        connection.survey_queue_auto = survey_queue_setting.auto
         await survey.recover()
+        # recover() may have paused auto (a run cut short by the restart).
+        connection.survey_queue_auto = survey_queue_setting.auto
     publish_calibration_status(calibration, connection.publish_lidar_mount)
 
     connection.subscribe_commands(on_command_bytes)
@@ -2047,6 +2147,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([survey.run(drive_stop)] if survey is not None else []),
             # The recordings in the registration (recordings.py).
             *([recordings_watcher.run(drive_stop)] if recordings_watcher is not None else []),
+            # Starts waiting recordings when the robot is idle (survey_queue.py).
+            *([survey_queue[0].run(drive_stop)] if survey_queue[0] is not None else []),
             # Copies survey recordings to the server, paused while a survey or
             # a mission run is active (recording_upload.py).
             *([recording_uploader.run(drive_stop)] if recording_uploader is not None else []),

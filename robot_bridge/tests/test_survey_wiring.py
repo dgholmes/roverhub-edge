@@ -375,6 +375,13 @@ def test_survey_config_defaults_and_env(make_config, monkeypatch):
     monkeypatch.delenv("DETECTION_PAUSE_FILE")
     assert c.survey_python.endswith("ros2_python.sh")
     assert (c.survey_max_duration_s, c.survey_min_free_gb, c.survey_nav_yield_timeout_s) == (3600.0, 2.0, 45.0)
+    assert (c.survey_queue_auto, c.survey_queue_idle_s) == (True, 120.0)
+    assert BridgeConfig.from_env().survey_queue_auto is True
+    monkeypatch.setenv("SURVEY_QUEUE_AUTO", "0")
+    monkeypatch.setenv("SURVEY_QUEUE_IDLE_S", "30")
+    assert (BridgeConfig.from_env().survey_queue_auto, BridgeConfig.from_env().survey_queue_idle_s) == (False, 30.0)
+    monkeypatch.delenv("SURVEY_QUEUE_AUTO")
+    monkeypatch.delenv("SURVEY_QUEUE_IDLE_S")
     monkeypatch.setenv("NAV_PYTHON", "/usr/bin/python3")
     monkeypatch.setenv("SURVEY_ROOT", "/data/surveys")
     monkeypatch.setenv("SURVEY_MAX_DURATION_S", "1800")
@@ -388,6 +395,7 @@ def test_survey_config_defaults_and_env(make_config, monkeypatch):
 @pytest.mark.parametrize("field, value", [
     ("survey_max_duration_s", 10.0), ("survey_max_duration_s", float("inf")),
     ("survey_min_free_gb", -1.0), ("survey_nav_yield_timeout_s", 0.0),
+    ("survey_queue_idle_s", -1.0), ("survey_queue_idle_s", 3601.0),
 ])
 def test_survey_limits_are_checked(make_config, field, value):
     with pytest.raises(ValueError):
@@ -470,7 +478,8 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     # survey/status goes out through a wrapper that also tells the recordings
     # watcher when the state changes (recordings.py, 0.0.29)
     assert ("build_survey_controller(config, publish_survey_status, connection.publish_survey_map,\n"
-            "                                     recording_fetcher=recording_fetcher)") in src
+            "                                     recording_fetcher=recording_fetcher, queue=survey_queue_store,\n"
+            "                                     on_interrupted_run=on_interrupted_survey_run)") in src
     # the recordings are copied to the server, paused while a survey or a run
     # is active, and poked when a survey's processing ends (recording_upload.py)
     assert "(survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)" in src
@@ -481,6 +490,15 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     assert "survey=survey," in src and "calibration=calibration," in src
     # restart cleanup before any command can arrive, and never leave the lidar held on the way out
     assert src.index("await survey.recover()") < src.index("connection.subscribe_commands(on_command_bytes)")
+    # the processing queue (survey_queue.py, 0.0.57): its runner exists before
+    # recover() (whose interrupted-run hook pauses auto through it), runs in
+    # the gather, looks again when a run ends or the recordings change, and
+    # its auto switch rides in the registration
+    assert src.index("survey_queue[0] = QueueRunner(") < src.index("await survey.recover()")
+    assert "survey_queue[0].run(drive_stop)" in src
+    assert 'status.state in ("done", "failed", "discarded", "idle")' in src
+    assert src.count("survey_queue[0].poke()") == 2
+    assert "connection.survey_queue_auto = survey_queue_setting.auto" in src
     assert "await survey.close()" in src
     assert "survey.run(drive_stop)" in src and "calibration.run(drive_stop)" in src
     assert "safety.moving_source = make_robot_moving(drive," in src

@@ -519,6 +519,13 @@ class BridgeConfig:
     survey_min_free_gb: float = 2.0
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
+    # The processing queue (survey_queue.py, 0.0.57): whether waiting
+    # recordings are processed by themselves (until SET_SURVEY_QUEUE says
+    # otherwise -- that choice is kept in BRIDGE_STATE_DIR and wins), and how
+    # long the robot must have been idle first, so processing does not start
+    # between two commands of an operator about to survey again.
+    survey_queue_auto: bool = True
+    survey_queue_idle_s: float = 120.0
     # The stairs controller (stairs_controller.py, spec 2026-12-10): off by
     # default, so no device climbs until the operator turns it on; while off,
     # every Stairs step is refused as before (stairs_not_supported_by_sdk).
@@ -673,6 +680,7 @@ class BridgeConfig:
             ("SURVEY_MAX_DURATION_S", self.survey_max_duration_s, 60.0, 4 * 3600.0),
             ("SURVEY_MIN_FREE_GB", self.survey_min_free_gb, 0.0, 1000.0),
             ("SURVEY_NAV_YIELD_TIMEOUT_S", self.survey_nav_yield_timeout_s, 5.0, 300.0),
+            ("SURVEY_QUEUE_IDLE_S", self.survey_queue_idle_s, 0.0, 3600.0),
             ("RECORDING_UPLOAD_MBPS", self.recording_upload_mbps, 0.0, 10000.0),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
@@ -944,6 +952,10 @@ class BridgeConfig:
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
+            # Anything but an explicit off value keeps the default (on).
+            survey_queue_auto=os.environ.get("SURVEY_QUEUE_AUTO", "1").strip().lower()
+            not in ("0", "false", "no", "off"),
+            survey_queue_idle_s=float(os.environ.get("SURVEY_QUEUE_IDLE_S", "120")),
             # Only an explicit "true" turns the stairs controller on.
             stairs_enabled=os.environ.get("STAIRS_ENABLED", "false").strip().lower() == "true",
             stairs_mode=os.environ.get("STAIRS_MODE", "hybrid").strip().lower() or "hybrid",
