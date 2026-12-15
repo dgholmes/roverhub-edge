@@ -188,6 +188,94 @@ def test_the_grid_grows_as_the_robot_walks_out_of_it():
     assert max(small.shape) <= 500
 
 
+# ---- past the cell limit the grid coarsens (COEX, 2026-12-15) -------------------
+
+def test_past_the_cell_limit_the_grid_coarsens_instead_of_stopping():
+    g = sm.SurveyGrid(max_cells=500)          # 50 m a side at 0.1 m
+    g.ensure(-60.0, 60.0, -5.0, 5.0)          # a 120 m walk
+    assert max(g.shape) <= 500
+    assert g.res > sm.RESOLUTION_M
+    assert math.log2(g.res / sm.RESOLUTION_M) == pytest.approx(round(math.log2(g.res / sm.RESOLUTION_M)))
+    ny, nx = g.shape
+    assert g.origin_x <= -60.0 and g.origin_x + nx * g.res >= 60.0
+    # the origin stays a whole number of cells from (0, 0)
+    assert g.origin_x / g.res == pytest.approx(round(g.origin_x / g.res))
+    assert g.origin_y / g.res == pytest.approx(round(g.origin_y / g.res))
+
+
+def test_coarsening_stops_at_the_coarsest_resolution_and_then_caps():
+    g = sm.SurveyGrid(max_cells=100)
+    g.ensure(-5000.0, 5000.0, -1.0, 1.0)
+    assert g.res == pytest.approx(sm.MAX_COARSE_RESOLUTION_M)
+    assert max(g.shape) <= 100
+
+
+def test_coarsening_keeps_walls_open_floor_and_what_was_never_seen():
+    g = sm.SurveyGrid(max_cells=4000)
+    wall_x, wall_y = 3.05, 1.05
+    open_x, open_y = -2.05, -1.05
+    ix, iy, _ = g.cell_of(np.array([wall_x]), np.array([wall_y]))
+    ox, oy, _ = g.cell_of(np.array([open_x]), np.array([open_y]))
+    nx = g.shape[1]
+    for _ in range(5):
+        g.add(iy * nx + ix, oy * nx + ox)
+    # a person's trace: one hit, then looked through
+    px, py, _ = g.cell_of(np.array([-2.15]), np.array([-1.05]))
+    g.add(py * nx + px, np.array([], dtype=np.int64))
+    seen_before = np.count_nonzero(g.seen_mask())
+
+    g.coarsen()
+    assert g.res == pytest.approx(0.2)
+
+    def at(x, y):
+        cx, cy, inside = g.cell_of(np.array([x]), np.array([y]))
+        assert inside.all()
+        return int(cy[0]), int(cx[0])
+
+    assert g.occupied_mask()[at(wall_x, wall_y)]
+    assert g.seen_mask()[at(open_x, open_y)] and not g.occupied_mask()[at(open_x, open_y)]
+    assert not g.seen_mask()[at(10.0, 10.0)]
+    assert 0 < np.count_nonzero(g.seen_mask()) <= seen_before
+
+
+def test_a_survey_that_outgrows_its_grid_still_draws_the_room_and_judges_drift():
+    s = sm.SurveyMap(max_cells=200)           # 20 m at 0.1 m: the first scan outgrows it
+    s.set_level(accel_at_start())
+    now = 0.0
+    for i in range(13):
+        pts, sensor = scan(-3.0 + i * 0.5, 0.0, seed=i)
+        s.integrate(pts, sensor, now)
+        now += 0.5
+    assert s.grid.res > sm.RESOLUTION_M
+    payload = s.map_payload()
+    frame = schema.SurveyMapFrame(robot_id="r", site_id="s", survey_id="v", seq=0,
+                                  captured_at="t", **payload)
+    img = sm.decode_grey_png(base64.b64decode(frame.cells_png_b64))
+    col = int((4.95 - frame.origin_x_m) / frame.resolution_m)
+    row = int((frame.origin_y_m - 0.0) / frame.resolution_m)
+    assert img[row, col] == sm.OCCUPIED
+    now += sm.OLD_GAP_S + 1.0
+    _loop(s, now)
+    assert s.drift == "good"
+
+
+def test_scans_waiting_to_settle_land_in_the_right_place_after_a_coarsening():
+    s, now = _built(path=[(-3.0 + i * 0.5, 0.0) for i in range(13)])
+    assert s._pending
+    s.grid.coarsen()
+    now += sm.OLD_GAP_S + 1.0
+    now, agreements = _loop(s, now)
+    judged = [a for a in agreements if a is not None]
+    assert judged and min(judged) > 0.8
+    assert s.drift == "good"
+    # and half a metre off still reads as drift at the coarser cells
+    s2, now2 = _built(path=[(-3.0 + i * 0.5, 0.0) for i in range(13)])
+    s2.grid.coarsen()
+    now2 += sm.OLD_GAP_S + 1.0
+    _loop(s2, now2, offset=(0.6, 0.5))
+    assert s2.drift in ("watch", "bad")
+
+
 # ---- what goes out ---------------------------------------------------------------
 
 def test_the_map_payload_is_a_valid_survey_map_frame_and_decodes():
