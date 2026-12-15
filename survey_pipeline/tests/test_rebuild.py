@@ -650,7 +650,7 @@ def test_a_survey_without_a_bag_is_the_live_map(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# watching it (0.0.50): the bridge's preview map and numbers
+# watching it (0.0.53): the bridge's preview map and numbers
 # --------------------------------------------------------------------------
 
 class RecordingWatch(rebuild.RebuildWatch):

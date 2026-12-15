@@ -1,4 +1,4 @@
-"""The rebuild's preview map and numbers (0.0.50): survey_controller.RebuildPreview.
+"""The rebuild's preview map and numbers (0.0.53): survey_controller.RebuildPreview.
 
 On 2026-12-15 an operator surveyed for 60 min and then waited two hours for the
 rebuild with nothing to look at. Now, while the map is rebuilt from the
