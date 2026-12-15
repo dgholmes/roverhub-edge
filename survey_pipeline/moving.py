@@ -206,6 +206,52 @@ def write_preview(result: MovingResult, cloud: "np.ndarray", path: Path) -> None
 # the server's levelling, as its survey.json records it
 # --------------------------------------------------------------------------
 
+def flattening_of(survey_doc: dict) -> Optional[Callable[["np.ndarray"], "np.ndarray"]]:
+    """The server's flattening of a survey said to be flat (0.0.55), as a
+    function of raw (N, 3) points, or None when it did not flatten it. The
+    server (roverhub-backend maps/survey_flatten.py transform_record) rotated
+    the upload by `rotation` and moved every point down by the drift field's
+    bilinear height at its x, y, BEFORE it levelled; survey.json keeps both."""
+    flatten = (survey_doc or {}).get("flatten") or {}
+    if not isinstance(flatten, dict) or not flatten.get("applied"):
+        return None
+    record = flatten.get("transform")
+    try:
+        rotation = np.asarray(record["rotation"], dtype=np.float64)
+        spec = record["field"]
+        origin = np.asarray(spec["origin"], dtype=np.float64)
+        cell = float(spec["cell_m"])
+        floor_z = float(spec["floor_z_m"])
+        heights = np.asarray(spec["heights"], dtype=np.float64)
+    except (TypeError, KeyError, ValueError, IndexError):
+        raise PipelineError("the cloud's record of how it flattened this map is unreadable") from None
+    if (rotation.shape != (3, 3) or origin.shape != (2,) or heights.ndim != 2 or not heights.size
+            or not (math.isfinite(cell) and cell > 0) or not math.isfinite(floor_z)
+            or not (np.all(np.isfinite(rotation)) and np.all(np.isfinite(origin))
+                    and np.all(np.isfinite(heights)))):
+        raise PipelineError("the cloud's record of how it flattened this map is unreadable")
+    nx, ny = heights.shape
+
+    def apply(points: "np.ndarray") -> "np.ndarray":
+        out = np.asarray(points, dtype=np.float64).reshape(-1, 3) @ rotation.T
+        # scans.flatten.Field.drift on the backend: bilinear between cell centres, clamped at the edges.
+        f = (out[:, :2] - origin) / cell - 0.5
+        f[:, 0] = np.clip(f[:, 0], 0.0, nx - 1.0)
+        f[:, 1] = np.clip(f[:, 1], 0.0, ny - 1.0)
+        i0 = np.minimum(np.floor(f[:, 0]).astype(np.int64), max(nx - 2, 0))
+        j0 = np.minimum(np.floor(f[:, 1]).astype(np.int64), max(ny - 2, 0))
+        i1 = np.minimum(i0 + 1, nx - 1)
+        j1 = np.minimum(j0 + 1, ny - 1)
+        a = f[:, 0] - i0
+        b = f[:, 1] - j0
+        z = ((1 - a) * (1 - b) * heights[i0, j0] + a * (1 - b) * heights[i1, j0]
+             + (1 - a) * b * heights[i0, j1] + a * b * heights[i1, j1])
+        out[:, 2] -= z - floor_z
+        return out
+
+    return apply
+
+
 def levelling_of(survey_doc: dict) -> Tuple[Optional[List[List[float]]], float]:
     """(rotation or None, angle) from a floor's survey.json, as maps/survey.py
     writes it: None when the server did not rotate the survey."""

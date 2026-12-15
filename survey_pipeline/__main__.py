@@ -160,7 +160,7 @@ def _params_from_dir(survey_dir: Path) -> dict:
     except (OSError, ValueError):
         return {}
     params = doc.get("params", doc) if isinstance(doc, dict) else {}
-    return {k: params[k] for k in ("survey_id", "name", "floor_index", "map_id") if k in params}
+    return {k: params[k] for k in ("survey_id", "name", "floor_index", "map_id", "floor_shape") if k in params}
 
 
 def _window(text: Optional[str]) -> Tuple[float, Optional[float]]:

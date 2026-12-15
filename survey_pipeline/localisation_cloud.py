@@ -45,7 +45,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .common import PipelineError
-from .moving import levelling_of
+from .moving import flattening_of, levelling_of
 
 EDGE_ROOT = Path(__file__).resolve().parent.parent
 CLOUD_LOCALISER = EDGE_ROOT / "nav_stack" / "nav_stack" / "cloud_localiser.py"
@@ -119,6 +119,11 @@ def levelled_cloud(raw: np.ndarray, survey_doc: dict) -> Tuple[np.ndarray, Optio
     grid (pipeline step 6) and the localisation cloud both come from it."""
     rotation, angle = levelling_of(survey_doc)
     raw = np.asarray(raw, dtype=np.float64).reshape(-1, 3)
+    # A floor said to be flat (0.0.55) was flattened on the server before it
+    # was levelled: the same, in the same order, here.
+    flatten = flattening_of(survey_doc)
+    if flatten is not None:
+        raw = flatten(raw)
     if rotation is None:
         return raw, None, angle
     return raw @ np.asarray(rotation, dtype=np.float64).T, rotation, angle

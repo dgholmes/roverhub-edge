@@ -37,13 +37,17 @@ stopped by then -- see fastlio.py):
      A skipped search is never cached: a run with the flag gone searches;
   5. upload: POST /map-surveys with the cloud, the track and the moved layer,
      all in the survey's RAW frame (track_frame=raw), and the floor's name
-     (floor_label) when there is one. THE SERVER LEVELS IT (maps/survey.py),
-     rotating the track and the moved layer with the cloud; then poll the job.
+     (floor_label) when there is one, and whether the floor is flat
+     (floor_shape, 0.0.55) when the operator said. THE SERVER LEVELS IT
+     (maps/survey.py), rotating the track and the moved layer with the cloud --
+     and, for a floor said to be flat, first takes the lidar's height drift
+     out (its refusal comes back as a warning); then poll the job.
      A run again from the console (REPROCESS_SURVEY, params["reprocess"])
      always uploads again, to the map and floor it is given;
   6. the planning grid, in the map's levelled frame, built EXACTLY on the grid
-     the server stored: its survey.json gives the rotation it applied, and the
-     same rotation is applied here to the full cloud; the stored grid, floor
+     the server stored: its survey.json gives the rotation it applied (and the
+     flattening before it, for a floor said to be flat), and the same is
+     applied here to the full cloud; the stored grid, floor
      and track are fetched. planning_grid.py (vendored) builds it from the FULL
      cloud -- moved things stay obstacles until someone removes them in the map
      editor, whose cloud edits re-rasterise the grid under them. Then PUT
@@ -413,6 +417,11 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         label = params.get("floor_label")
         if isinstance(label, str) and label.strip():
             fields["floor_label"] = label.strip()[:40]
+        # Is the floor flat (0.0.55)? "flat" has the server take the lidar's
+        # height drift out; "uneven" keeps real ramps. Not said: not sent.
+        shape = params.get("floor_shape")
+        if shape in FLOOR_SHAPES:
+            fields["floor_shape"] = shape
         files = [("cloud", cloud_path, "{}.pcd".format(survey_id), "application/octet-stream"),
                  ("track", track_path, "{}-track.csv".format(survey_id), "text/csv")]
         if moved_ok:
@@ -434,7 +443,10 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     result.map_id = made.get("map_id") or map_id
     result.details["server"] = {k: made.get(k) for k in (
         "version", "levelled", "levelled_deg", "track_frame", "tilt_after_deg", "size_cells",
-        "moved_blobs")}
+        "moved_blobs", "floor_shape", "flatten")}
+    # What the server has to say about the map it made, e.g. that a floor said
+    # to be flat could not be flattened (and why).
+    result.warnings.extend(w for w in (made.get("warnings") or []) if isinstance(w, str) and w)
     quality = made.get("quality")
     if isinstance(quality, dict):
         result.details["quality"] = {k: quality.get(k) for k in ("passed", "failed") if k in quality}
@@ -473,7 +485,11 @@ OPTIONAL_UPLOAD_FIELDS = {
                  "backend); Find moving things again may not be offered for it",
     "floor_label": "the cloud does not take a floor's name with a survey yet (an older "
                    "backend), so the floor's name was not set: rename the floor in the map",
+    "floor_shape": "the cloud does not take a floor's shape with a survey yet (an older "
+                   "backend), so a floor said to be flat was not flattened",
 }
+# StartSurveyParams.floor_shape's values (shared/schemas/survey.py FloorShape, 0.0.55).
+FLOOR_SHAPES = ("flat", "uneven")
 
 
 def _post_dropping_unknown(post, fields: Dict[str, str], result: PipelineResult) -> dict:

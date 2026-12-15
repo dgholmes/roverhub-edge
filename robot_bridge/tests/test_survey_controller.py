@@ -184,6 +184,14 @@ async def test_start_lends_the_lidar_then_records_with_cameras_off_by_default(ri
     assert len(r.procs) == 1
 
 
+async def test_survey_json_records_the_floor_shape(rig):
+    r = rig()
+    await r.c.start(start_params(floor_shape="flat"), "operator-1")
+    await settle(r.c, "recording")
+    record = json.loads((r.root / "sv-1" / "survey.json").read_text())
+    assert record["floor_shape"] == "flat"
+
+
 async def test_recording_tells_main_so_the_saved_position_is_cleared(rig):
     r = rig()
     heard = []
