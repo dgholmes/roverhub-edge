@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+
+import pytest
 from datetime import datetime, timedelta, timezone
 
 from survey_queue import QUEUE_FILE, QueueSetting, QueueStore
@@ -83,3 +85,25 @@ def test_setting_persists_and_defaults(tmp_path):
     assert QueueSetting(tmp_path, False).auto is True
     assert json.loads((tmp_path / "survey-queue.json").read_text()) == {
         "auto": True, "paused_reason": None}
+
+
+def test_requeue_after_failure_gives_a_fresh_interruption_budget(tmp_path):
+    store = _store(tmp_path)
+    store.enqueue("s1", {})
+    store.mark("s1", "processing")
+    store.interrupted("s1")
+    assert store.interrupted("s1").state == "failed"
+    again = store.enqueue("s1", {})
+    assert again.state == "queued" and again.interrupted == 0 and again.error is None
+    store.mark("s1", "processing")
+    assert store.interrupted("s1").state != "failed"
+
+
+def test_a_survey_id_that_is_not_a_plain_folder_name_is_refused(tmp_path):
+    store = _store(tmp_path)
+    for bad in ("../x", "a/b", ".hidden", ""):
+        for call in (store.enqueue, store.mark, store.interrupted, store.move_to_front):
+            args = {store.enqueue: ({},), store.mark: ("failed",)}.get(call, ())
+            with pytest.raises(ValueError):
+                call(bad, *args)
+    assert not (tmp_path.parent / "x").exists()

@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -55,10 +56,25 @@ MAX_INTERRUPTIONS = 2
 INTERRUPTED_TWICE = "processing was interrupted twice by a restart"
 
 
+# A survey id names its folder: the same rule as survey_controller's
+# plain_survey_id, repeated here so this module stands alone.
+_SURVEY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def _check_id(survey_id: str) -> None:
+    if not (_SURVEY_ID_RE.fullmatch(survey_id) and ".." not in survey_id):
+        raise ValueError(f"not a plain survey id: {survey_id!r}")
+
+
 def _atomic_write(path: Path, text: str) -> None:
+    """The temp file is flushed to disk before it replaces the old one, so a
+    power cut leaves the old file or the new one, never an empty new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -97,14 +113,20 @@ class QueueStore:
             return None
 
     def write(self, entry: QueueEntry) -> None:
+        _check_id(entry.survey_id)
         _atomic_write(self._path(entry.survey_id), json.dumps(asdict(entry)))
 
     def enqueue(self, survey_id: str, params: dict) -> QueueEntry:
         """Put a recording in line. One already in line keeps its place."""
+        _check_id(survey_id)
         entry = self.read(survey_id)
         if entry is None:
             entry = QueueEntry(survey_id, "queued", self._now(), params=dict(params))
         else:
+            if entry.state in ("failed", "processed", "none"):
+                # A retry after a failure (or a run again after a finished one)
+                # starts with a fresh interruption budget.
+                entry.interrupted = 0
             entry.state = "queued"
             entry.params = dict(params)
             entry.error = None
@@ -115,6 +137,7 @@ class QueueStore:
 
     def mark(self, survey_id: str, state: str, *, map_id: Optional[str] = None,
              error: Optional[str] = None) -> None:
+        _check_id(survey_id)
         entry = self.read(survey_id) or QueueEntry(survey_id, state, self._now())
         entry.state = state
         if map_id is not None:
@@ -126,6 +149,7 @@ class QueueStore:
 
     def interrupted(self, survey_id: str) -> QueueEntry:
         """Count one restart that found this recording mid-processing."""
+        _check_id(survey_id)
         entry = self.read(survey_id) or QueueEntry(survey_id, "processing", self._now())
         entry.interrupted += 1
         if entry.interrupted >= MAX_INTERRUPTIONS:
@@ -138,6 +162,7 @@ class QueueStore:
     def move_to_front(self, survey_id: str) -> int:
         """Run this one next. Returns its 1-based place in line (1 unless an
         earlier recording was also moved to the front)."""
+        _check_id(survey_id)
         entry = self.read(survey_id)
         if entry is not None:
             entry.front = True
