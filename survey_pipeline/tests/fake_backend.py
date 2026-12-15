@@ -52,6 +52,7 @@ class FakeBackend:
         self.moved_puts = []
         self.fail_survey_job = None
         self.refuse_fields = set()     # an older backend's 400 for a field it does not know
+        self.job_result_extra = {}     # merged into a survey job's result (e.g. "flatten", "warnings")
         self.polls_before_done = 1
         # The survey replay (roverhub-backend surveys/router.py): records by
         # survey id, takes and their files by (survey id, take id), and each
@@ -189,6 +190,7 @@ class FakeBackend:
                     result = backend.make_map(fields["map_id"], fields["site_id"], fields["name"],
                                               int(fields.get("floor", 0)), parts["cloud"]["data"],
                                               parts["cloud"]["filename"], parts["track"]["data"], moved)
+                    result.update(backend.job_result_extra)
                     final, error = "succeeded", None
                 backend.jobs[job_id] = {"job_id": job_id, "kind": "survey", "map_id": fields["map_id"],
                                         "status": "running", "stage": "levelling", "result": result,

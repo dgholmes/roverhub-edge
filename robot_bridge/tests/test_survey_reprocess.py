@@ -344,3 +344,19 @@ async def test_reprocess_runs_with_the_robot_link_down(make_config):
     sender, _ = _sender(make_config, survey, sdk_connected=False, battery=None)
     result = await sender.handle_command(_cmd({"survey_id": "sv-1"}))
     assert result.current_stage == "execution_completed", result.failure_reason
+
+
+# ---- the floor's shape (0.0.53) -------------------------------------------------------------
+
+async def test_process_again_keeps_the_surveys_floor_shape(rig):
+    r = rig()
+    recorded(r.root, floor_shape="flat")
+    await r.c.reprocess(reprocess_params(floor_index=0, map_id=None))
+    assert r.pipeline.calls[-1][1].floor_shape == "flat"
+
+
+async def test_process_again_of_a_survey_that_did_not_say_sends_none(rig):
+    r = rig()
+    recorded(r.root, floor_shape="sideways")   # not one of ours: dropped, not refused
+    await r.c.reprocess(reprocess_params())
+    assert r.pipeline.calls[-1][1].floor_shape is None
