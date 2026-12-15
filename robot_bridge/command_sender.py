@@ -413,7 +413,10 @@ def _survey_schema():
 
 
 def _merge_asked_of_old_schema(model, params: dict) -> bool:
-    asked = any(params.get(name) not in (None, False) for name in MERGE_PARAM_NAMES)
+    # `merge` counts when true (false is the default an old schema honours);
+    # the others whenever present, so window_start_s=0.0 counts.
+    asked = bool(params.get("merge")) or any(params.get(name) is not None
+                                             for name in MERGE_PARAM_NAMES if name != "merge")
     return asked and "merge" not in getattr(model, "model_fields", {})
 
 # The Greet button and Greeter mode (0.0.36, greet.py / greeter.py). getattr

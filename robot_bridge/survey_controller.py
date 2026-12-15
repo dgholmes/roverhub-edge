@@ -107,8 +107,13 @@ ADDING TO A MAP FLOOR (0.0.57; the root repo's docs/superpowers/specs/
   * then, in `starting` ("Placing the robot on the map"), BEFORE the pause file:
     NavLink.find(hint = AMCL's last pose or None, whole_map=True,
     floor=floor_index). Only "placed" with the whole map not disagreeing
-    stands; anything else (no answer, refused, dropped, unavailable -- the
-    cloud localiser answers that -- a link error) ends the start `failed`,
+    stands. Under the cloud localiser (NAV_LOCALISER=cloud: the finder answers
+    "unavailable" there) it is the node's own 3-D locate within 3 m of its
+    last pose instead -- Set position's path, NavLink.set_initial_pose --
+    accepted only `matched`; the node's rival-ratio refusal ("ambiguous")
+    stands in for the whole-map check, and with no last pose the robot is
+    not placed (the node has no whole-map search). Anything else (no answer,
+    refused, dropped, unavailable, unmatched, a link error) ends the start `failed`,
     "REJECTED_MERGE_NOT_PLACED: <the spec's sentence>", with nothing paused
     or started. The finder's pose is base_link's; the seed is the LIDAR's
     (lidar_mount.scan_from_base with the mount in use), MergeSeed source
@@ -1220,10 +1225,12 @@ class SurveyController:
                                  (f"this robot runs map {have!r}, not {params.map_id!r}" if have
                                   else f"this robot runs no map, not {params.map_id!r}")
                                  + " -- use \"Use this map\" first, then add the survey")
-        if floor is not None and floor != params.floor_index:
+        if floor != params.floor_index:   # None (not known) fails closed
             raise SurveyRejected(MERGE_MAP_MISMATCH,
-                                 f"the robot is on floor {floor} of map {params.map_id!r}, not floor "
-                                 f"{params.floor_index} -- change floor first")
+                                 (f"the robot is on floor {floor} of map {params.map_id!r}, not floor "
+                                  f"{params.floor_index} -- change floor first") if floor is not None else
+                                 (f"which floor of map {params.map_id!r} the robot runs is not known -- "
+                                  "change floor (or use the map) again, then add the survey"))
         held = (facts.get("floor_hashes") or {}).get(str(params.floor_index))
         if not held:
             raise SurveyRejected(MERGE_MAP_MISMATCH,
@@ -1266,29 +1273,63 @@ class SurveyController:
         link = self.nav_link
         last = getattr(link, "last_pose", None)
         hint = (last.x_m, last.y_m, last.yaw_rad) if last is not None else None
-        try:
-            result = await link.find(hint, whole_map=True, floor=params.floor_index)
-        except Exception as exc:  # noqa: BLE001 -- NavLinkError, or anything: not placed
-            logger.warning("survey %s: the locate could not be sent: %s", params.survey_id, exc)
-            result = None
-        placed = (result is not None and getattr(result, "outcome", None) == "placed"
-                  and getattr(result, "whole_map", None) != "disagrees" and result.pose is not None)
+        if getattr(link, "localiser_mode", None) == "cloud":
+            base, fit, why = await self._locate_with_cloud_localiser(link, hint, params)
+        else:
+            base, fit, why = await self._locate_with_finder(link, hint, params)
         mount = self._mount()
-        if not placed or mount is None:
+        if base is None or mount is None:
             logger.warning("survey %s: not placed on map %s floor %d (%s)", params.survey_id, params.map_id,
-                           params.floor_index,
-                           "no answer" if result is None else
-                           f"{result.outcome} {result.reason or ''} whole map {result.whole_map}".strip())
+                           params.floor_index, why if base is None else "no lidar mount")
             raise SurveyFailed(f"{MERGE_NOT_PLACED}: {MERGE_NOT_PLACED_SENTENCE}")
-        x, y, yaw = self._lidar_pose(tuple(result.pose), mount)
+        x, y, yaw = self._lidar_pose(base, mount)
         seed = self._schema.MergeSeed(
             source="located", x_m=x, y_m=y, z_m=None, yaw_deg=math.degrees(yaw), map_id=params.map_id,
             floor_index=params.floor_index, map_hash=params.map_hash, stamp=utc_now().isoformat())
         logger.info("survey %s: placed on map %s floor %d, base_link (%.2f, %.2f, %.0f deg), lidar (%.2f, "
                     "%.2f, %.0f deg), fit %s", params.survey_id, params.map_id, params.floor_index,
-                    result.pose[0], result.pose[1], math.degrees(result.pose[2]), x, y, math.degrees(yaw),
-                    result.fit)
+                    base[0], base[1], math.degrees(base[2]), x, y, math.degrees(yaw), fit)
         return seed.model_dump(mode="json")
+
+    async def _locate_with_finder(self, link, hint, params) -> tuple:
+        """Under AMCL: the 3-D finder (NavLink.find) near the hint, then the
+        whole map -- the whole map alone with no hint. Only "placed" with the
+        whole map not disagreeing stands. (base_link pose or None, fit, why)."""
+        try:
+            result = await link.find(hint, whole_map=True, floor=params.floor_index)
+        except Exception as exc:  # noqa: BLE001 -- NavLinkError, or anything: not placed
+            return None, None, f"the locate could not be sent: {exc}"
+        if (result is None or getattr(result, "outcome", None) != "placed"
+                or getattr(result, "whole_map", None) == "disagrees" or result.pose is None):
+            why = ("no answer" if result is None else
+                   f"finder {result.outcome} {result.reason or ''}, whole map {result.whole_map}")
+            return None, None, why
+        return tuple(result.pose), result.fit, None
+
+    async def _locate_with_cloud_localiser(self, link, hint, params) -> tuple:
+        """Under the cloud localiser (NAV_LOCALISER=cloud) the finder answers
+        "unavailable / cloud_localiser": the node finds the robot itself. So
+        the locate is the node's own fresh 3-D locate from a hint -- what Set
+        position does there (NavLink.set_initial_pose; the relay's
+        CloudPlacer), searching within 3 m of the node's last pose.
+        Only a `matched` answer stands, at the pose the node found
+        (base_link's). There is no whole-map agreement here: the node's own
+        rival-ratio refusal ("ambiguous") stands in for it. The node has no
+        whole-map search, so with no last pose the robot is not placed (the
+        sentence asks for Set position). Counted as a placement by NavLink
+        itself (`placements`), exactly as Set position is; nothing more.
+        (base_link pose or None, fit, why)."""
+        if hint is None:
+            return None, None, "the cloud localiser has no pose to search from (no whole-map search)"
+        try:
+            placed = await link.set_initial_pose(*hint)
+        except Exception as exc:  # noqa: BLE001 -- NavLinkError, or anything: not placed
+            return None, None, f"the locate could not be sent: {exc}"
+        if placed is None or not getattr(placed, "matched", False):
+            why = ("no answer" if placed is None else
+                   f"cloud localiser did not match ({placed.reason or 'no reason'})")
+            return None, None, why
+        return (placed.x_m, placed.y_m, placed.yaw_rad), placed.fit, None
 
     async def _start_flow(self) -> None:
         params, stamp = self._params, self._stamp
@@ -1744,9 +1785,9 @@ class SurveyController:
         """REPROCESS_SURVEY's merge fields (0.0.57) for the pipeline, or None for
         an ordinary Process again. A pin is base_link's pose as the operator
         placed the robot's marker; it is converted to the lidar's like the
-        located seed. With no known mount it is passed as it came (logged):
-        the fit searches a metre round it, and refusing would leave no way
-        to place the survey at all. Any other seed is passed as it came."""
+        located seed. With no known mount it is refused
+        (REJECTED_MERGE_NOT_PLACED), never passed unconverted. Any other seed
+        is passed as it came."""
         if not getattr(params, "merge", False):
             return None
         given = {key: getattr(params, key, None) for key in MERGE_REPROCESS_KEYS}
@@ -1754,11 +1795,10 @@ class SurveyController:
         if seed is not None and seed.get("source") == "pin":
             mount = self._mount()
             if mount is None:
-                logger.warning("survey %s: the lidar mount is not known; the pin is used as base_link's pose",
-                               params.survey_id)
-            else:
-                x, y, yaw = self._lidar_pose((seed["x_m"], seed["y_m"], math.radians(seed["yaw_deg"])), mount)
-                seed.update(x_m=x, y_m=y, yaw_deg=math.degrees(yaw))
+                raise SurveyRejected(MERGE_NOT_PLACED, "where the lidar sits on the robot is not known, so the "
+                                                       "pin cannot be turned into where the survey starts")
+            x, y, yaw = self._lidar_pose((seed["x_m"], seed["y_m"], math.radians(seed["yaw_deg"])), mount)
+            seed.update(x_m=x, y_m=y, yaw_deg=math.degrees(yaw))
         given["seed"] = seed
         return given
 

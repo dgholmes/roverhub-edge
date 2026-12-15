@@ -87,7 +87,7 @@ A start is refused, with the reason in the toast, when:
 | `REJECTED_DISK_FULL` | Less than `SURVEY_MIN_FREE_GB` free under `SURVEY_ROOT` |
 | `REJECTED_SURVEY_UNAVAILABLE` | The device's `shared/` is older than 0.0.23 |
 | `REJECTED_MERGE_MAP_MISMATCH` | Add to this floor: the robot does not run that map, is on another floor of it, or its copy of the floor hashes differently from the console's (0.0.57) |
-| `REJECTED_MERGE_NOT_PLACED` | Add to this floor: the robot could not place itself on the map (the 3-D finder found no single answer). Also on `survey/status` as the start's `failed` reason (0.0.57) |
+| `REJECTED_MERGE_NOT_PLACED` | Add to this floor: the robot could not place itself on the map. Under AMCL the 3-D finder searches near the last pose and then the whole map, and the whole map must agree. Under the cloud localiser (`NAV_LOCALISER=cloud`) the node runs its own 3-D locate within 3 m of its last pose (Set position's path): only a match counts, its own `ambiguous` refusal stands in for the whole-map check, and a robot with no pose is not placed, so set its position first. Also on `survey/status` as the start's `failed` reason. And a Process-again pin when the lidar mount is not known (0.0.57) |
 | `REJECTED_MERGE_WINDOW` | Process again with a window: the recording cannot give that window, or the window was sent without a merge (0.0.57) |
 | `REJECTED_ROBOT_MOVING` | Add to this floor while the robot moves: it is located where it stands (0.0.57) |
 

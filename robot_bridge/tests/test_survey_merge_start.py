@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 import survey_controller as sc
 from command_sender import CommandSender
-from nav_link import FindResult, NavLinkError
+from nav_link import FindResult, NavLinkError, PlacedPose
 from safety_manager import SafetyManager
 from shared.schemas import survey as schema
 from shared.schemas.commands import Command
@@ -45,6 +45,9 @@ class FakeNavLink:
         self.raises = raises
         self.last_pose = last_pose
         self.calls = []
+        self.placed_calls = []
+        self.localiser_mode = None
+        self.placed = None   # set_initial_pose's answer under the cloud localiser
         self.gate = asyncio.Event()
         self.gate.set()
 
@@ -55,6 +58,14 @@ class FakeNavLink:
         if self.raises is not None:
             raise self.raises
         return None if self.result == "none" else self.result
+
+    async def set_initial_pose(self, x, y, yaw):
+        self.placed_calls.append((x, y, yaw))
+        self.order.append("place")
+        await self.gate.wait()
+        if self.raises is not None:
+            raise self.raises
+        return self.placed
 
 
 class OrderedPause(sc.NavPause):
@@ -114,7 +125,9 @@ async def test_merge_start_refused_when_nav_map_differs(rig):
     for facts in ({"map_id": "map-other", "floor_index": 2, "floor_hashes": {"2": HASH}},
                   {"map_id": None, "floor_index": None, "floor_hashes": {}},
                   # the right map, but the robot runs another floor of it
-                  {"map_id": "map-1", "floor_index": 0, "floor_hashes": {"0": OTHER, "2": HASH}}):
+                  {"map_id": "map-1", "floor_index": 0, "floor_hashes": {"0": OTHER, "2": HASH}},
+                  # which floor it runs is not known: fail closed
+                  {"map_id": "map-1", "floor_index": None, "floor_hashes": {"2": HASH}}):
         r = rig(nav_map=facts)
         with pytest.raises(sc.SurveyRejected) as err:
             await r.c.start(merge_params())
@@ -345,6 +358,8 @@ class _Survey:
     ("START_SURVEY", {"survey_id": "sv-1", "name": "Hall", "map_id": "map-1", "merge": True,
                       "map_hash": HASH}),
     ("REPROCESS_SURVEY", {"survey_id": "sv-1", "map_id": "map-1", "window_start_s": 3.0}),
+    # a window from the very start, with merge spelled false: still a merge ask
+    ("REPROCESS_SURVEY", {"survey_id": "sv-1", "map_id": "map-1", "merge": False, "window_start_s": 0.0}),
 ])
 async def test_merge_params_refused_on_an_older_schema(make_config, monkeypatch, kind, params):
     import command_sender
@@ -379,3 +394,64 @@ async def test_merge_start_refused_while_the_robot_moves(make_config):
     await sender._survey_command(Command(command_id="c-2", robot_id="robot-dev-01", type="START_SURVEY",
                                          label="START_SURVEY", params=plain, initiated_by="operator-1"), plain)
     assert len(survey.calls) == 1
+
+
+# ---- under the cloud localiser (NAV_LOCALISER=cloud): the node's own locate ---------------
+
+NODE_POSE = SimpleNamespace(x_m=1.5, y_m=0.5, yaw_rad=1.4)
+
+
+def cloud_rig(rig, placed, last_pose=NODE_POSE, **kw):
+    r = rig(last_pose=last_pose, **kw)
+    r.link.localiser_mode = "cloud"
+    r.link.placed = placed
+    return r
+
+
+async def test_cloud_localiser_matched_locate_gives_the_converted_seed(rig):
+    mount = (0.3, 0.1, math.radians(10.0))
+    r = cloud_rig(rig, PlacedPose(matched=True, reason=None, x_m=2.0, y_m=1.0, yaw_rad=math.pi / 2, fit=0.9),
+                  mount=mount)
+    await r.c.start(merge_params())
+    await settle(r.c, "recording")
+    assert r.link.calls == []                         # the finder is never asked
+    assert r.link.placed_calls == [(1.5, 0.5, 1.4)]   # from the node's last pose
+    assert r.order == ["place", "engage"]
+    seed = json.loads((r.root / "sv-m" / "survey.json").read_text())["seed"]
+    assert seed["source"] == "located"
+    assert seed["x_m"] == pytest.approx(1.9) and seed["y_m"] == pytest.approx(1.3)
+    assert seed["yaw_deg"] == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("placed", [
+    PlacedPose(matched=False, reason="ambiguous", x_m=1.5, y_m=0.5, yaw_rad=1.4, fit=None),
+    PlacedPose(matched=False, reason="poor_fit", x_m=1.5, y_m=0.5, yaw_rad=1.4, fit=0.3),
+    PlacedPose(matched=False, reason="timeout", x_m=1.5, y_m=0.5, yaw_rad=1.4, fit=None),
+    None,
+])
+async def test_cloud_localiser_unmatched_locate_refuses_and_never_pauses(rig, placed):
+    r = cloud_rig(rig, placed)
+    await r.c.start(merge_params())
+    await settle(r.c, "failed")
+    assert r.c.status.error == f"REJECTED_MERGE_NOT_PLACED: {SENTENCE}"
+    assert "engage" not in r.order and r.runner.starts == [] and r.link.calls == []
+
+
+async def test_cloud_localiser_with_no_pose_refuses(rig):
+    r = cloud_rig(rig, PlacedPose(matched=True, reason=None, x_m=0, y_m=0, yaw_rad=0, fit=0.9), last_pose=None)
+    await r.c.start(merge_params())
+    await settle(r.c, "failed")
+    assert r.c.status.error == f"REJECTED_MERGE_NOT_PLACED: {SENTENCE}"
+    assert r.link.placed_calls == [] and r.link.calls == [] and "engage" not in r.order
+
+
+async def test_a_pin_with_no_lidar_mount_is_refused(rig):
+    r = rig(mount=None)
+    recorded(r.root)
+    pin = {"source": "pin", "x_m": 2.0, "y_m": 1.0, "yaw_deg": 90.0, "map_id": "map-1",
+           "floor_index": 2, "stamp": "2026-12-15T10:00:00+00:00"}
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1", map_id="map-1", floor_index=2,
+                                                         merge=True, seed=pin))
+    assert err.value.code == "REJECTED_MERGE_NOT_PLACED"
+    assert r.pipeline.calls == [] and r.c.state == "idle"
