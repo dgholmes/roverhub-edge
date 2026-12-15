@@ -399,3 +399,30 @@ def test_offset_and_window_cut_share_one_bag_start(survey, config_for):
     scans, start, _ = rebuild.scan_window(bag_file, (start_bag, None))
     assert start == first_log
     assert scans == len(lidar) - k
+
+
+# --------------------------------------------------------------------------
+# the live path's break (stop at a broken lidar path) and a window
+# --------------------------------------------------------------------------
+
+def test_a_window_is_not_cut_at_the_live_paths_break(survey, monkeypatch):
+    """The whole bag stops replaying at the live path's break; a tail window,
+    the recovery from that break, is never cut there (its times count from the
+    survey's start, not the window's) -- it is judged on its own path."""
+    sdir, _ = survey
+    asked = []
+
+    async def broke(self):
+        asked.append(self.plan.window)
+        return {"at_s": 40.0, "at": "40 s", "cut_s": 30.0, "speed_mps": 41.0, "of_s": 60.0}
+
+    monkeypatch.setattr(rebuild._Legs, "live_break", broke)
+    whole, _ = _rebuild(sdir, _config(sdir.parent), FakeSystem())
+    assert whole.record["cut"]["cut_s"] == 30.0
+    assert whole.record["attempts"][0]["stop_at_s"] == 30.0
+
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), FakeSystem(poses=(500,)), window=(5.0, None))
+    assert asked == [None]
+    assert "cut" not in outcome.record
+    assert all("stop_at_s" not in a for a in outcome.record["attempts"])
+    assert outcome.used == "rebuild" and outcome.stop is None
