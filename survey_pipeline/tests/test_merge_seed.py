@@ -66,6 +66,14 @@ def test_t_good_is_the_last_good_time_before_t0():
     # the jump nearest before t0, past an early flag
     jumped = straight_track(seconds=3100, jump_at=loss)
     assert ms.t_good_s(jumped, check_with(300.0), before_s=loss + 10.0) == loss
+    # one loss seen several ways (a slip, a drift right after it, a jump inside
+    # them) is one flagged run: its start, not the latest flag inside it
+    one_loss = lc.Check(available=True, why="", stretches=[
+        {"kind": "slip", "start_s": 300.0, "end_s": 305.0, "seconds": 5.0},
+        {"kind": "slip", "start_s": loss, "end_s": loss + 10.0, "seconds": 10.0},
+        {"kind": "drift", "start_s": loss + 12.0, "end_s": loss + 30.0, "seconds": 18.0}])
+    jumped_inside = straight_track(seconds=3100, jump_at=loss + 15.0)
+    assert ms.t_good_s(jumped_inside, one_loss, before_s=loss + 50.0) == loss
     # nothing before t0: None (the caller seeds from t0 itself)
     assert ms.t_good_s(track, check_with(2000.0), before_s=1000.0) is None
     # the seed from it is at ~49:40 with a small search: the robot stood after the loss

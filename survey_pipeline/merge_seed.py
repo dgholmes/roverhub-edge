@@ -71,25 +71,36 @@ def t_good_s(parent_track: Any, check: Optional[lc.Check],
     JUMP_STEP_M, taken at the sample before it) and every start of a legs
     check's flagged stretch (slip or drift) is a candidate.
 
-    With `before_s` (a tail's t0, path clock): the candidate nearest at or
-    before it -- the loss the window follows, not a harmless flag much
-    earlier in the recording. Without it: the earliest. None when no
-    candidate qualifies (the parent's tracking never failed before t0)."""
+    With `before_s` (a tail's t0, path clock): the start of the flagged run
+    nearest at or before it -- the loss the window follows, not a harmless
+    flag much earlier in the recording. Stretches and jumps less than the
+    legs check's MERGE_GAP_S apart are one run, so a loss seen as a slip, a
+    drift and a jump starts where the first of them does. Without
+    `before_s`: the earliest. None when nothing qualifies (the parent's
+    tracking never failed before t0)."""
     track = _track_array(parent_track)
-    candidates: List[float] = []
+    events: List[Tuple[float, float]] = []          # (start, end), path clock
     if len(track) >= 2:
         runs, breaks, _jumped = load()["pg"].split_runs(track[:, 1:3], JUMP_STEP_M)
         if breaks:
             end = -1
             for run in runs[:-1]:                   # each run's last sample, before its jump
                 end += len(run)
-                candidates.append(float(track[end, 0]))
+                events.append((float(track[end, 0]), float(track[end, 0])))
     if check is not None and check.available and check.stretches:
-        candidates += [float(s["start_s"]) for s in check.stretches]
-    if before_s is not None:
-        candidates = [c for c in candidates if c <= float(before_s)]
-        return max(candidates) if candidates else None
-    return min(candidates) if candidates else None
+        events += [(float(s["start_s"]), float(s.get("end_s", s["start_s"]))) for s in check.stretches]
+    if not events:
+        return None
+    if before_s is None:
+        return min(start for start, _ in events)
+    starts: List[float] = []
+    reach = -math.inf
+    for start, end in sorted(events):
+        if start > reach + lc.MERGE_GAP_S:
+            starts.append(start)                    # a new flagged run
+        reach = max(reach, end)
+    starts = [s for s in starts if s <= float(before_s)]
+    return max(starts) if starts else None
 
 
 def choose_t0(recording: lc.Recording, t_good_s: float, still_s: float = STILL_S,
