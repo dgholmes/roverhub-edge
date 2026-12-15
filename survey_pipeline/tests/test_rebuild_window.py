@@ -270,10 +270,11 @@ def test_a_flagged_window_uploads_its_take_on_the_survey_axis_and_no_map(survey,
     assert backend.uploads == [] and not any(m == "POST" for m, _ in backend.requests)
     # the take, on the survey store's own axis
     key = ("srv-test", "manual-tail-5-end")
-    take = surveys["takes"][key]
-    paths = json.loads(surveys["files"][key]["paths.json"])
-    assert paths["kind"] == "tail_window" and paths["window_start_bag_s"] == 5.0
-    offset = paths["path_t0_bag_s"]
+    # as the backend's put_take keeps it: validated as ReplayTake
+    from shared.schemas.survey_replay import ReplayTake
+    take = ReplayTake.model_validate(surveys["takes"][key]).model_dump(mode="json")
+    assert take["kind"] == "tail"
+    offset = take["path_t0_bag_s"]
     assert offset is not None and 0.0 <= offset < 2.0
     assert take["window_start_s"] == pytest.approx(5.0 - offset, abs=1e-6)
     assert take["source"] == "replay" and "segments.json" in surveys["files"][key]
@@ -292,8 +293,10 @@ def test_the_original_take_publishes_the_offset_to_the_bag(survey, config_for):
     sdir, _ = survey
     with FakeBackend() as backend:
         result = run_process(sdir, PARAMS, config_for(backend.url), None)
-        paths = json.loads(backend.surveys["files"][("srv-test", "original")]["paths.json"])
+        from shared.schemas.survey_replay import ReplayTake
+        original = ReplayTake.model_validate(backend.surveys["takes"][("srv-test", "original")])
     assert result.error is None, result.error
+    assert original.kind is None and "path_t0_bag_s" not in " ".join(original.warnings)
     bag_file = sources.find_lidar_bag(sdir)[1]
     first_log, first_pose, lags = None, None, []
     with open(bag_file, "rb") as handle:
@@ -308,4 +311,43 @@ def test_the_original_take_publishes_the_offset_to_the_bag(survey, config_for):
     # the same bag start the rebuild cuts a window on, so store_s + offset is
     # the window's own clock
     assert rebuild.window_scans(bag_file, (5.0, None))[1] == first_log
-    assert paths["path_t0_bag_s"] == pytest.approx((first_pose + lag - first_log) / 1e9, abs=2e-3)
+    assert original.path_t0_bag_s == pytest.approx((first_pose + lag - first_log) / 1e9, abs=2e-3)
+
+
+def test_an_unknown_bag_clock_is_said_never_mixed(survey, monkeypatch):
+    """Without path_t0_bag_s a take says so in its warnings, and a window's
+    take is refused rather than given bag seconds as axis seconds."""
+    from survey_pipeline import replay
+    sdir, _ = survey
+    monkeypatch.setattr(replay, "bag_clock", lambda *_a, **_kw: (None, None))
+    original = replay.original_take(sdir, "srv-test", lambda: "T")
+    assert original.take["path_t0_bag_s"] is None and replay.NO_BAG_CLOCK in original.take["warnings"]
+    bag_file = sources.find_lidar_bag(sdir)[1]
+    with pytest.raises(ValueError, match="path_t0_bag_s"):
+        replay.window_take(sdir, "srv-test", bag_file, (5.0, None), lambda: "T")
+
+
+def test_the_bag_clock_reads_only_the_bags_head(survey, monkeypatch):
+    """bag_clock stops after LAG_SCANS lidar headers: a survey bag is gigabytes."""
+    from survey_pipeline import replay
+    sdir, _ = survey
+    bag_file = sources.find_lidar_bag(sdir)[1]
+    full_start, full_lag = replay.bag_clock(bag_file)
+    assert full_start == rebuild.window_scans(bag_file, (5.0, None))[1] and full_lag is not None
+    monkeypatch.setattr(replay, "LAG_SCANS", 3)
+    seen = []
+    real = replay.mcap_lite.make_reader
+
+    def counting(handle):
+        reader = real(handle)
+        inner = reader.iter_messages
+
+        def iter_messages(topics=None):
+            for item in inner(topics):
+                seen.append(item[1].topic)
+                yield item
+        reader.iter_messages = iter_messages
+        return reader
+    monkeypatch.setattr(replay.mcap_lite, "make_reader", counting)
+    assert replay.bag_clock(bag_file, start_ns=full_start)[0] == full_start
+    assert seen == ["/livox/lidar"] * 3

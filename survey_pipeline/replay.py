@@ -576,8 +576,7 @@ class _Contents:
         self.imu: Optional[_Imu] = None
         self.lidar: Optional[array] = None
         self.lidar_stamps: Optional[np.ndarray] = None
-        # With `clock` (_read_bag): the bag's start -- its earliest receive time
-        # on ANY topic, where `ros2 bag play --start-offset` counts from -- and
+        # bag_clock(): the bag's start (where a window's seconds count from) and
         # the lidar's median receive-minus-header lag, which together put the
         # survey's time axis on the bag's clock (path_t0_bag_s).
         self.first_log_ns: Optional[int] = None
@@ -592,11 +591,9 @@ def _lidar_stamp(into: array, message) -> None:
 
 
 def _read_bag(files: Sequence[Path], odom: Optional[str] = None, legs: Optional[str] = None,
-              imu: Optional[str] = None, lidar: Optional[str] = None,
-              clock: bool = False) -> _Contents:
+              imu: Optional[str] = None, lidar: Optional[str] = None) -> _Contents:
     """One pass over the bag's files, collecting the topics asked for. A
-    survey bag is gigabytes of lidar, so every topic is read in the same pass.
-    `clock`: also the bag's start and the lidar's receive lag (_Contents)."""
+    survey bag is gigabytes of lidar, so every topic is read in the same pass."""
     out = _Contents()
     handlers = {}
     parse = load()["sb"].parse_odometry if (odom or legs) else None
@@ -609,30 +606,57 @@ def _read_bag(files: Sequence[Path], odom: Optional[str] = None, legs: Optional[
     if imu:
         out.imu = _Imu()
         handlers[imu] = out.imu.add
-    lags = array("q")
     if lidar:
         out.lidar = array("q")
-
-        def on_lidar(m) -> None:
-            before = len(out.lidar)
-            _lidar_stamp(out.lidar, m)
-            if clock and len(out.lidar) > before and before % 10 == 0:
-                lags.append(int(m.log_time) - out.lidar[-1])
-        handlers[lidar] = on_lidar
-    first: Optional[int] = None
+        handlers[lidar] = lambda m: _lidar_stamp(out.lidar, m)
     for path in files:
         with open(path, "rb") as handle:
             for _schema, channel, message in mcap_lite.make_reader(handle).iter_messages(
-                    topics=None if clock else list(handlers)):
-                if clock:
-                    first = message.log_time if first is None else min(first, message.log_time)
-                handler = handlers.get(channel.topic)
-                if handler is not None:
-                    handler(message)
-    if clock:
-        out.first_log_ns = first
-        out.lidar_offset_ns = int(np.median(np.array(lags, dtype=np.int64))) if len(lags) else None
+                    topics=list(handlers)):
+                handlers[channel.topic](message)
     return out
+
+
+# How many lidar headers the receive lag is taken over, and how many messages
+# (any topic) the bag's start is looked for in when metadata.yaml has none.
+# Both passes stop early: a survey bag is gigabytes, and these sit at its head.
+LAG_SCANS = 100
+START_MESSAGES = 2000
+
+
+def bag_clock(bag_file: Path, start_ns: Optional[int] = None
+              ) -> Tuple[Optional[int], Optional[int]]:
+    """(the bag's start ns, the lidar's median receive-minus-header lag ns).
+    The start is `start_ns` when given (a window's rebuild.json bag_start_ns,
+    exactly what the rebuild cut on), else metadata.yaml's starting_time, else
+    the earliest receive time among the bag's first START_MESSAGES messages
+    (rosbag2 writes in time order). Either is None when it cannot be told."""
+    bag_file = Path(bag_file)
+    if start_ns is None:
+        start_ns = _metadata_times(bag_file)[0]
+    lags: List[int] = []
+    first: Optional[int] = None
+    try:
+        if start_ns is None:
+            with open(bag_file, "rb") as handle:
+                for n, (_s, _c, message) in enumerate(mcap_lite.make_reader(handle).iter_messages()):
+                    first = message.log_time if first is None else min(first, message.log_time)
+                    if n + 1 >= START_MESSAGES:
+                        break
+            start_ns = first
+        with open(bag_file, "rb") as handle:
+            stamps = array("q")
+            for _s, _c, message in mcap_lite.make_reader(handle).iter_messages(topics=[LIDAR_TOPIC]):
+                before = len(stamps)
+                _lidar_stamp(stamps, message)
+                if len(stamps) > before:
+                    lags.append(int(message.log_time) - stamps[-1])
+                if len(lags) >= LAG_SCANS:
+                    break
+    except (OSError, ValueError):
+        pass
+    lag = int(np.median(np.array(lags, dtype=np.int64))) if lags else None
+    return (None if start_ns is None else int(start_ns)), lag
 
 
 def path_t0_bag_s(contents: _Contents, origin_ns: int) -> Optional[float]:
@@ -705,13 +729,11 @@ def lidar_stamps(bag_file: Path, cache: Optional[Path]) -> np.ndarray:
 
 
 def _read_survey(bag_file: Path, cache: Optional[Path]) -> _Contents:
-    # The lidar headers are read even when cached: their receive lag places the
-    # survey's time axis on the bag's clock (path_t0_bag_s), and the pass reads
-    # every chunk anyway.
     stamps = _cached_stamps(bag_file, cache)
     contents = _read_bag([bag_file], odom=ODOM_TOPIC, legs=LEGS_TOPIC, imu=IMU_TOPIC,
-                         lidar=LIDAR_TOPIC, clock=True)
+                         lidar=None if stamps is not None else LIDAR_TOPIC)
     contents.lidar_stamps = stamps if stamps is not None else _store_stamps(contents.lidar, cache)
+    contents.first_log_ns, contents.lidar_offset_ns = bag_clock(bag_file)
     return contents
 
 
@@ -900,11 +922,15 @@ def _kept_up(poses: int, scans: int) -> Optional[bool]:
 
 def _take_files(directory: Path, meta: dict, take: Track, legs: Optional[Track],
                 segments: List[dict], origin_ns: int, has_legs: bool, warnings: List[str],
-                extra_paths: Optional[dict] = None) -> TakeFiles:
+                contents: Optional[_Contents] = None) -> TakeFiles:
     """take.json's fields (meta supplies the rest), paths.json and the
     segments, written to directory. legs are the fitted legs, or None; the
     legs written are those inside the take's time span."""
     shown = _span(legs, take)
+    offset = path_t0_bag_s(contents, origin_ns) if contents is not None else None
+    warnings = list(warnings)
+    if offset is None:
+        warnings.append(NO_BAG_CLOCK)
     record = {
         "take_id": meta["take_id"],
         "survey_id": meta["survey_id"],
@@ -929,13 +955,13 @@ def _take_files(directory: Path, meta: dict, take: Track, legs: Optional[Track],
         "fit_residual_m": meta["fit_residual_m"],
         "created_at": meta["created_at"],
         "warnings": list(warnings),
+        # 0.0.57: a tail window's take says so; every take says where the
+        # survey's time axis starts on the bag's clock (None: not known).
+        "kind": meta.get("kind"),
+        "path_t0_bag_s": offset,
     }
     paths = {"take_id": meta["take_id"], "take": _rows(take, origin_ns),
              "legs": _rows(shown, origin_ns)}
-    # paths.json is stored as sent (roverhub-backend surveys/store.py), so the
-    # take's clock facts ride here rather than in a new ReplayTake field:
-    # path_t0_bag_s, and a tail window's kind and bag-clock window.
-    paths.update({k: v for k, v in (extra_paths or {}).items() if v is not None})
     files = TakeFiles(Path(directory), record, paths, segments)
     files.write()
     return files
@@ -974,8 +1000,7 @@ def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str],
                 fit_residual_m=None, created_at=now())
     origin = int(take.stamp_ns[0])
     return _take_files(root / ORIGINAL, meta, take, fitted, segments, origin,
-                       _judged(fitted, segments), warnings,
-                       {"path_t0_bag_s": path_t0_bag_s(contents, origin)})
+                       _judged(fitted, segments), warnings, contents)
 
 
 def _check_import(label: str, window_start_s: float, window_duration_s: Optional[float],
@@ -1110,10 +1135,12 @@ def rebuild_take(survey_dir: Path, survey_id: str, odometry_bag: Path, take_id: 
 
 # A tail window's take (tail recovery, 2026-12-15): take ids are a closed set
 # of shapes (shared TAKE_ID_RE), so it is "manual-tail-<start>-<end|end>" with
-# the window's bag seconds ("." as "p"), and paths.json says kind "tail_window"
-# -- what a reader counts windows by, so ordinary replays are never counted.
+# the window's bag seconds ("." as "p"), and ReplayTake.kind is "tail" -- what
+# a reader counts windows by, so ordinary replays are never counted.
 TAIL_TAKE_PREFIX = "manual-tail-"
-TAIL_WINDOW_KIND = "tail_window"
+TAIL_KIND = "tail"
+NO_BAG_CLOCK = ("where the survey's time axis starts on the recording's clock could not be "
+                "told (path_t0_bag_s), so a window cannot be given from this take's times")
 
 
 def window_take_id(window) -> str:
@@ -1124,28 +1151,31 @@ def window_take_id(window) -> str:
 
 
 def window_take(survey_dir: Path, survey_id: str, odometry_bag: Path, window,
-                now: Callable[[], str], contents: Optional[_Contents] = None) -> TakeFiles:
+                now: Callable[[], str], contents: Optional[_Contents] = None,
+                bag_start_ns: Optional[int] = None) -> TakeFiles:
     """A window's rebuilt path (its own pipeline/rebuild-<window>/odometry/) as
-    a take on the survey's ONE time axis, placed and judged as rebuild_take's
-    -- so its first_bad_s compares with the parent's divergence. `window` is
-    in bag seconds; window_start_s is the same instant on the survey's axis
-    (window - path_t0_bag_s), and paths.json carries both, with
-    path_t0_bag_s and kind "tail_window"."""
+    a take (kind "tail") on the survey's ONE time axis, placed and judged as
+    rebuild_take's -- so its first_bad_s compares with the parent's
+    divergence. `window` is in bag seconds from `bag_start_ns` (the rebuild's
+    own, from rebuild.json); window_start_s is the same instant on the axis,
+    window - path_t0_bag_s. ValueError when path_t0_bag_s cannot be told:
+    the two clocks are never mixed."""
     survey_dir = Path(survey_dir)
     if contents is None:
         contents = survey_contents(survey_dir)
+    if bag_start_ns is not None:
+        contents.first_log_ns = int(bag_start_ns)
     original, _legs, _levelled = _original(contents, [])
     offset = path_t0_bag_s(contents, int(original.stamp_ns[0]))
+    if offset is None:
+        raise ValueError(NO_BAG_CLOCK)
     start_bag = float(window[0] or 0.0)
     end_bag = None if window[1] is None else float(window[1])
-    start_s = max(0.0, start_bag - (offset or 0.0))
+    start_s = max(0.0, start_bag - offset)
     duration = None if end_bag is None else max(end_bag - start_bag, 0.1)
     label = "Tail window from {}".format(_mmss(start_s))
-    files = _placed_take(survey_dir, survey_id, odometry_bag, window_take_id(window), "replay",
-                         label, None, start_s, duration, None, now, contents, [],
-                         {"kind": TAIL_WINDOW_KIND, "path_t0_bag_s": offset,
-                          "window_start_bag_s": start_bag, "window_end_bag_s": end_bag})
-    return files
+    return _placed_take(survey_dir, survey_id, odometry_bag, window_take_id(window), "replay",
+                        label, None, start_s, duration, None, now, contents, [], kind=TAIL_KIND)
 
 
 def _mmss(seconds: float) -> str:
@@ -1157,7 +1187,7 @@ def _placed_take(survey_dir: Path, survey_id: str, odometry_bag: Path, take_id: 
                  label: str, preset: Optional[str], window_start_s: float,
                  window_duration_s: Optional[float], rate: Optional[float],
                  now: Callable[[], str], contents: Optional[_Contents],
-                 warnings: List[str], extra_paths: Optional[dict] = None) -> TakeFiles:
+                 warnings: List[str], kind: Optional[str] = None) -> TakeFiles:
     """A replay's /Odometry as a take placed in the original take's frame
     (import_take, rebuild_take). `warnings` start the take's own."""
     survey_dir = Path(survey_dir)
@@ -1194,10 +1224,9 @@ def _placed_take(survey_dir: Path, survey_id: str, odometry_bag: Path, take_id: 
                 window_duration_s=None if window_duration_s is None else float(window_duration_s),
                 rate=None if rate is None else float(rate), scans_in_window=scans,
                 kept_up=_kept_up(len(take), scans), fit=fit, fit_residual_m=residual,
-                created_at=now())
+                created_at=now(), kind=kind)
     return _take_files(root / take_id, meta, take, fitted, segments, origin,
-                       _judged(fitted, segments), warnings,
-                       dict({"path_t0_bag_s": path_t0_bag_s(contents, origin)}, **(extra_paths or {})))
+                       _judged(fitted, segments), warnings, contents)
 
 
 # --------------------------------------------------------------------------

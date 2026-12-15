@@ -373,9 +373,8 @@ def test_window_run_uploads_the_windows_map(survey_root, config_for):
     # the window's path is a take of its own, on the survey's time axis
     assert result.merge_id == "mrg-1"
     take = client.takes["manual-tail-5-end"]
-    paths = json.loads(client.take_files[("manual-tail-5-end", "paths.json")])
-    assert paths["kind"] == "tail_window" and paths["window_start_bag_s"] == 5.0
-    assert take["window_start_s"] == pytest.approx(5.0 - paths["path_t0_bag_s"], abs=1e-6)
+    assert take["kind"] == "tail" and take["path_t0_bag_s"] is not None
+    assert take["window_start_s"] == pytest.approx(5.0 - take["path_t0_bag_s"], abs=1e-6)
     assert "original" not in client.takes                    # the parent's takes are not redone
 
 
@@ -424,3 +423,51 @@ def test_canvas_headers_parse():
                          "X-Resolution-M": "0.05"}) == {
         "origin_xy_m": [-1.5, 2.25], "size_cells": [40, 30], "resolution_m": 0.05}
     assert parse_canvas({"x-size-cells": "40,30"}) is None
+
+
+def test_a_window_is_not_seeded_from_survey_json(survey_root, config_for):
+    """survey.json's seed is where the SURVEY began; a tail window starts later,
+    so it is seeded from the parent's track (or a pin), never from that."""
+    sdir = survey_root / "srv-test"
+    with FakeBackend() as backend:
+        parent = run_process(sdir, {"survey_id": "srv-test", "name": "Test office",
+                                    "floor_index": 0, "map_id": MAP_ID},
+                             config_for(backend.url), None)
+        survey_doc = json.loads(backend.maps[MAP_ID]["files"][0]["survey"])
+    assert parent.error is None, parent.error
+    meta_path = sdir / "survey.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    meta["seed"] = _seed(source="located")
+    meta_path.write_text(json.dumps(meta))
+    _window_rebuild(sdir)
+    T, raw = _fit_transform(sdir)
+    canvas, floor = _canvas_and_floor(raw, T)
+    client = FakeClient(T, canvas, floor, survey_doc=survey_doc)
+    params = {"survey_id": "srv-test", "name": "Test office", "floor_index": 0, "map_id": MAP_ID,
+              "merge": True, "window_start_s": WINDOW[0], "window_end_s": WINDOW[1]}
+    result = run_process(sdir, params, config_for("http://127.0.0.1:9"), None, client=client)
+    assert result.error is None, result.error
+    (post,) = client.merge_posts
+    assert json.loads(post["fields"]["seed"])["source"] == "parent_track"
+    assert "seed_radius_m" in post["fields"]
+    # a pin still wins
+    pinned = run_process(sdir, dict(params, seed=_seed(source="pin")),
+                         config_for("http://127.0.0.1:9"), None, client=client)
+    assert pinned.error is None, pinned.error
+    assert json.loads(client.merge_posts[-1]["fields"]["seed"])["source"] == "pin"
+
+
+def test_merge_id_only_refuses_an_unknown_or_mismatched_merge(merge_setup, config_for):
+    sdir, T, canvas, floor = merge_setup
+    client = FakeClient(T, canvas, floor)
+    config = config_for("http://127.0.0.1:9")
+    base = {"survey_id": "srv-test", "map_id": MAP_ID, "floor_index": 0, "merge": True}
+    # never posted from here: refused, nothing built or PUT
+    unknown = run_process(sdir, dict(base, merge_id="mrg-1"), config, None, client=client)
+    assert unknown.error and "was not posted" in unknown.error and client.planning_puts == []
+    assert _run(sdir, config, client)[0].planning is True
+    for over, words in (({"map_id": "map-other"}, "map map-other"), ({"floor_index": 2}, "floor 2"),
+                        ({"window_start_s": 5.0}, "window")):
+        wrong = run_process(sdir, dict(base, merge_id="mrg-1", **over), config, None, client=client)
+        assert wrong.error and "does not match" in wrong.error and words in wrong.error, wrong.error
+    assert len(client.planning_puts) == 1

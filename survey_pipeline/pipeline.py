@@ -739,7 +739,9 @@ def _window_take_stage(survey_dir: Path, params: dict, config: PipelineConfig,
         odometry = sources.rebuilt_odometry_file(survey_dir, window)
         if odometry is None:
             raise ValueError("the window has no rebuilt path")
-        take = replay.window_take(survey_dir, result.survey_id, odometry, window, _now)
+        bag_start = (sources.read_record(survey_dir, window) or {}).get("bag_start_ns")
+        take = replay.window_take(survey_dir, result.survey_id, odometry, window, _now,
+                                  bag_start_ns=bag_start)
         notes: List[str] = []
         record = replay.survey_record(survey_dir, params, config, warnings=notes)
         client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
@@ -753,11 +755,10 @@ def _window_take_stage(survey_dir: Path, params: dict, config: PipelineConfig,
         traceback.print_exc(file=sys.stderr)
         result.warnings.append("{}: {}: {}".format(what, type(error).__name__, error))
         return
-    paths = take.paths
     result.details["window_take"] = {
-        "take_id": take.take["take_id"], "window_start_s": take.take["window_start_s"],
-        "first_bad_s": take.take["first_bad_s"], "path_t0_bag_s": paths.get("path_t0_bag_s"),
-        "window_start_bag_s": paths.get("window_start_bag_s")}
+        "take_id": take.take["take_id"], "kind": take.take["kind"],
+        "window_start_s": take.take["window_start_s"], "first_bad_s": take.take["first_bad_s"],
+        "path_t0_bag_s": take.take["path_t0_bag_s"]}
     _log("survey {}: the window's path is take {} (from {:.1f} s on the survey's axis)".format(
         result.survey_id, take.take["take_id"], take.take["window_start_s"]))
 
@@ -1032,12 +1033,15 @@ def _names_survey(survey_doc: Optional[dict], survey_id: str) -> bool:
     return named == survey_id or cloud == "{}.pcd".format(survey_id)
 
 
-def _given_seed(survey_dir: Path, params: dict) -> Optional[dict]:
+def _given_seed(survey_dir: Path, params: dict, window=None) -> Optional[dict]:
     """A seed someone gave: params' (a pin from the console, or START_SURVEY's
-    located pose passed on by the bridge), else the one the bridge kept in the
-    survey's survey.json ("seed" or "merge_seed")."""
+    located pose passed on by the bridge), else -- for a rescan only -- the
+    one the bridge kept in the survey's survey.json ("seed" or "merge_seed").
+    survey.json's seed is where the robot stood when the SURVEY began; a
+    tail window starts somewhere else, so it takes only a pin, else the
+    parent-track seed."""
     seed = params.get("seed")
-    if seed is None:
+    if seed is None and window is None:
         meta = _read_json(Path(survey_dir) / "survey.json") or {}
         seed = meta.get("seed") or meta.get("merge_seed")
     if seed is None:
@@ -1139,7 +1143,7 @@ def _merge_fields(survey_dir: Path, params: dict, config: PipelineConfig, client
         raise PipelineError("the recording could not be read for the merge's gravity: {}"
                             .format(error)) from None
     survey_doc = _survey_doc(client, map_id, floor)
-    seed = _given_seed(survey_dir, params)
+    seed = _given_seed(survey_dir, params, window)
     t0 = None
     if window is not None and seed is None:
         seed, radius, t0 = _tail_seed(survey_dir, inputs, window, map_id, floor, survey_doc,
@@ -1261,17 +1265,26 @@ def _merge_planning_only(survey_dir: Path, params: dict, config: PipelineConfig,
     merge's run kept -- the recording itself is not needed."""
     progress(STAGE_CHECKING)
     merge_id = str(params["merge_id"])
-    entry = (_read_json(survey_dir / WORK / MERGES_FILE) or {}).get(merge_id) or {}
-    if entry.get("work"):
-        work = survey_dir / entry["work"]
-    elif window is not None:
-        work = window_work(survey_dir, window)
-    else:
-        work = survey_dir / WORK
-    map_id = params.get("map_id") or entry.get("map_id")
-    if not map_id:
-        raise PipelineError("the merge's planning grid needs the map it is for")
-    floor = int(params.get("floor_index", entry.get("floor_index", 0)) or 0)
+    entry = (_read_json(survey_dir / WORK / MERGES_FILE) or {}).get(merge_id)
+    if not isinstance(entry, dict) or not entry.get("work") or not entry.get("map_id"):
+        raise PipelineError("merge {} was not posted from survey {} on this robot, so its planning "
+                            "grid cannot be built here".format(merge_id, result.survey_id))
+    map_id = str(entry["map_id"])
+    floor = int(entry.get("floor_index") or 0)
+    kept = entry.get("window")
+    kept = None if kept is None else (float(kept[0] or 0.0), None if kept[1] is None else float(kept[1]))
+    asked = []
+    if params.get("map_id") and str(params["map_id"]) != map_id:
+        asked.append("map {} (it is on map {})".format(params["map_id"], map_id))
+    if params.get("floor_index") is not None and int(params["floor_index"]) != floor:
+        asked.append("floor {} (it is on floor {})".format(params["floor_index"], floor))
+    if window is not None and window != kept:
+        asked.append("window {} (it was made from {})".format(
+            sources.window_name(window), "the whole survey" if kept is None else sources.window_name(kept)))
+    if asked:
+        raise PipelineError("merge {} does not match what was asked: {}".format(
+            merge_id, "; ".join(asked)))
+    work = survey_dir / entry["work"]
     cloud_path, track_path = work / "cloud.pcd", work / "track.csv"
     if not (cloud_path.is_file() and track_path.is_file()):
         raise PipelineError("survey {}'s cloud and path for merge {} are not kept on this robot "
