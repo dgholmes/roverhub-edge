@@ -1700,6 +1700,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_speed_ratio=(min(config.nav_speed_ratio, config.safety_max_speed_ratio)
                          if config.nav_speed_ratio > 0 else None),
         survey=survey,
+        # Built further down (after the sender), so read late.
+        survey_queue=lambda: survey_queue[0],
         survey_unavailable_reason=(None if survey is not None else
                                    "this robot's shared/ schemas are older than 0.0.23 -- update the device"),
         calibration=calibration,
@@ -2008,6 +2010,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # auto through it.
         def on_survey_queue_change() -> None:
             connection.survey_queue_auto = survey_queue_setting.auto
+            connection.survey_queue_blocked = survey_queue[0].blocked_reason
             if recordings_watcher is not None:
                 recordings_watcher.poke()
             publish_registration()
@@ -2022,9 +2025,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                 store=survey_queue_store, min_free_gb=config.survey_min_free_gb),
             idle_s=config.survey_queue_idle_s, on_change=on_survey_queue_change)
         connection.survey_queue_auto = survey_queue_setting.auto
+        connection.survey_queue_blocked = survey_queue[0].blocked_reason
         await survey.recover()
         # recover() may have paused auto (a run cut short by the restart).
         connection.survey_queue_auto = survey_queue_setting.auto
+        connection.survey_queue_blocked = survey_queue[0].blocked_reason
     publish_calibration_status(calibration, connection.publish_lidar_mount)
 
     connection.subscribe_commands(on_command_bytes)

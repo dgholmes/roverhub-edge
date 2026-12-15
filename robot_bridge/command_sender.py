@@ -276,6 +276,15 @@ LOCALISED_OUTCOMES = frozenset({"confirmed", "corrected"})
 REPROCESS_SURVEY_BUDGET_S = float(getattr(_commands_schema, "REPROCESS_SURVEY_BUDGET_S", 3600.0))
 
 
+# START_SURVEY's wait beyond the cmd_timeout_s grace (0.0.57): a new survey
+# may take over a queued recording's processing run, and the takeover waits up
+# to survey_controller.TAKEOVER_WAIT_S (30 s) for that run to be fully gone,
+# then the survey itself needs a few seconds to start. So the command's
+# budget is cmd_timeout_s + 45 s (75 s by default) rather than the bare 30 s,
+# which would time the command out while the takeover was still working.
+SURVEY_TAKEOVER_WAIT_S = 45.0
+
+
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
 
@@ -296,6 +305,8 @@ def expected_duration_s(command: Command) -> float:
         return FIND_MOVING_BUDGET_S
     if command.type == "REPROCESS_SURVEY":
         return REPROCESS_SURVEY_BUDGET_S
+    if command.type == "START_SURVEY":
+        return SURVEY_TAKEOVER_WAIT_S
     if command.type == "SYNC_MAP":
         return MAP_SYNC_BUDGET_S
     if command.type == "USE_NAV_MAP":
@@ -364,6 +375,9 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
+    # The survey queue (0.0.57): taking a recording first is new work; the
+    # setting follows SET_SURVEY_KEEP.
+    "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
     "SET_LIDAR_MOUNT", "RETURN",
     "SET_FLOOR",
     # The connection mode switch restarts the bridge too (0.0.49).
@@ -398,6 +412,7 @@ MISSION_RETURN_REFUSAL = "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
+UPDATE_SHARED_0_0_57 = "update the device's shared/ to 0.0.57 with update_edge.sh"
 
 # The Greet button and Greeter mode (0.0.36, greet.py / greeter.py). getattr
 # and a guarded import: a device whose shared/ is older still starts, and
@@ -506,6 +521,7 @@ class CommandSender:
         nav_speed_ratio: Optional[int] = None,
         nav_map_hash=None,
         survey=None,
+        survey_queue=None,
         survey_unavailable_reason: Optional[str] = None,
         calibration=None,
         map_sync=None,
@@ -646,6 +662,10 @@ class CommandSender:
         # device whose shared/ predates 0.0.23, and those are refused
         # REJECTED_SURVEY_UNAVAILABLE naming `survey_unavailable_reason`.
         self._survey = survey
+        # The processing queue's runner (survey_queue.QueueRunner), or a
+        # zero-argument callable returning it: main builds it after this
+        # sender, so it is read late. None: no queue on this bridge.
+        self._survey_queue = survey_queue
         self._survey_unavailable_reason = survey_unavailable_reason
         # The lidar's mount and calibration mode (lidar_calibration.
         # LidarCalibration, 0.0.23): SET_LIDAR_MOUNT / SET_CALIBRATION_MODE.
@@ -1741,14 +1761,17 @@ class CommandSender:
             # down must work whatever state the robot is in.
             self._adapter.set_speak_volume(_volume_fraction(params))
         elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY",
-                              "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "SKIP_MOVING_SEARCH"):
+                              "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "SKIP_MOVING_SEARCH",
+                              "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
             # hand with the ordinary controls. START/STOP ack once their work is
             # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
             # goes is on survey/status (survey_controller.py). Keep and Delete
             # recording (0.0.29) change the survey's files (recordings.py).
             # Skip for now (SKIP_MOVING_SEARCH, 0.0.29) acks at once: the
-            # search stops on its own next poll.
+            # search stops on its own next poll. PROCESS_SURVEY_NOW and
+            # SET_SURVEY_QUEUE (0.0.57) are the processing queue's
+            # (survey_queue.QueueRunner) and ack at once too.
             try:
                 await self._survey_command(command, params)
             finally:
@@ -1808,7 +1831,11 @@ class CommandSender:
                     raise SdkExecutionError(
                         "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before "
                         "starting a survey")
-                await self._survey.start(start, by)
+                # A takeover of a queued processing run (0.0.57) comes back as
+                # {"took_over": survey_id}: the ack says which one was cut.
+                took = await self._survey.start(start, by)
+                if isinstance(took, dict):
+                    command.result = took
             elif kind == "STOP_SURVEY":
                 await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
             elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
@@ -1823,6 +1850,20 @@ class CommandSender:
                                             "than keeping or deleting a recording (schema 0.0.29) -- "
                                             f"{UPDATE_SHARED_0_0_29}")
                 command.result = await handler(_validated(model, params, ()), by)
+            elif kind in ("PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE"):
+                # The processing queue (0.0.57). Results: {"queued_position",
+                # "started"} or {"auto"}. The runner is handed over late
+                # (main builds it after this sender), hence the callable.
+                now = kind == "PROCESS_SURVEY_NOW"
+                model = getattr(schema, "ProcessSurveyNowParams" if now else "SetSurveyQueueParams", None)
+                queue = self._survey_queue() if callable(self._survey_queue) else self._survey_queue
+                if model is None or queue is None:
+                    raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                            "than the survey processing queue (schema 0.0.57) -- "
+                                            f"{UPDATE_SHARED_0_0_57}")
+                valid = _validated(model, params, ())
+                command.result = (await queue.process_now(valid.survey_id) if now
+                                  else queue.set_auto(valid.auto))
             elif kind == "SKIP_MOVING_SEARCH":
                 # "Skip for now" (0.0.29): the ack's result is {"skipped": true},
                 # or {"skipped": false, "why": "already finished"} -- a skip

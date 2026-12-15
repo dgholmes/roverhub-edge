@@ -1083,3 +1083,19 @@ def test_registration_carries_survey_queue_auto_only_when_set(make_config):
     payload = json.loads(fake.published[1][1])
     assert payload["survey_queue_auto"] is False
     assert BridgeRegistration.model_validate(payload).survey_queue_auto is False
+
+
+def test_registration_carries_survey_queue_blocked_only_when_set(make_config):
+    """0.0.57: why the queue is waiting rides in the registration; None (not
+    blocked, or no queue) leaves the key out."""
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    assert "survey_queue_blocked" not in json.loads(fake.published[0][1])
+    manager.survey_queue_blocked = "walking"
+    manager.publish_registration("quad")
+    payload = json.loads(fake.published[1][1])
+    assert payload["survey_queue_blocked"] == "walking"
+    assert BridgeRegistration.model_validate(payload).survey_queue_blocked == "walking"

@@ -558,3 +558,115 @@ async def test_the_adapter_stops_a_rebuild_through_the_pipeline(make_config, tmp
 
 def test_asyncio_is_used():  # keeps the import honest for the async tests above
     assert asyncio.iscoroutinefunction(FakeSurvey.start)
+
+
+# ---- the processing queue's commands (0.0.57) ---------------------------------------------
+
+class FakeQueue:
+    def __init__(self):
+        self.calls = []
+
+    async def process_now(self, survey_id):
+        self.calls.append(("process_now", survey_id))
+        return {"queued_position": 1, "started": True}
+
+    def set_auto(self, auto):
+        self.calls.append(("set_auto", auto))
+        return {"auto": auto}
+
+
+def _queue_sender(make_config, queue, survey):
+    sender, safety, acks = _sender(make_config, survey=survey)
+    sender._survey_queue = queue
+    return sender, acks
+
+
+async def test_process_survey_now_acks_with_position(make_config):
+    queue = FakeQueue()
+    sender, _ = _queue_sender(make_config, queue, FakeSurvey())
+    command = _cmd("PROCESS_SURVEY_NOW", {"survey_id": "sv-1"})
+    command = await sender.handle_command(command)
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result == {"queued_position": 1, "started": True}
+    assert queue.calls == [("process_now", "sv-1")]
+
+
+async def test_set_survey_queue_acks_with_the_setting(make_config):
+    queue = FakeQueue()
+    sender, _ = _queue_sender(make_config, queue, FakeSurvey())
+    command = _cmd("SET_SURVEY_QUEUE", {"auto": False})
+    command = await sender.handle_command(command)
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result == {"auto": False}
+    assert queue.calls == [("set_auto", False)]
+
+
+async def test_the_queue_may_be_given_late_as_a_callable(make_config):
+    queue = FakeQueue()
+    sender, _ = _queue_sender(make_config, lambda: queue, FakeSurvey())
+    command = _cmd("SET_SURVEY_QUEUE", {"auto": True})
+    command = await sender.handle_command(command)
+    assert command.result == {"auto": True}
+
+
+async def test_start_survey_takeover_result_is_in_the_ack(make_config):
+    survey = FakeSurvey()
+
+    async def start(params, by):
+        survey.lidar_held = True
+        return {"took_over": "old"}
+    survey.start = start
+    sender, _, _ = _sender(make_config, survey=survey)
+    command = _cmd("START_SURVEY", START)
+    command = await sender.handle_command(command)
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result == {"took_over": "old"}
+
+
+async def test_start_survey_without_a_takeover_has_no_result(make_config):
+    sender, _, _ = _sender(make_config, survey=FakeSurvey())
+    command = _cmd("START_SURVEY", START)
+    command = await sender.handle_command(command)
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result is None
+
+
+async def test_the_queue_refusal_reaches_the_ack(make_config):
+    class Refusing(FakeQueue):
+        async def process_now(self, survey_id):
+            raise SurveyRejected("REJECTED_SURVEY_UNKNOWN", "there is no survey 'x' on this robot")
+    sender, _ = _queue_sender(make_config, Refusing(), FakeSurvey())
+    command = _cmd("PROCESS_SURVEY_NOW", {"survey_id": "x"})
+    command = await sender.handle_command(command)
+    assert command.current_stage == "execution_failed"
+    assert command.failure_reason.startswith("REJECTED_SURVEY_UNKNOWN")
+
+
+async def test_queue_commands_on_an_old_shared_are_refused_unavailable(make_config, monkeypatch):
+    monkeypatch.delattr(survey_schema, "ProcessSurveyNowParams")
+    monkeypatch.delattr(survey_schema, "SetSurveyQueueParams")
+    sender, _ = _queue_sender(make_config, FakeQueue(), FakeSurvey())
+    for t, params in (("PROCESS_SURVEY_NOW", {"survey_id": "sv-1"}), ("SET_SURVEY_QUEUE", {"auto": True})):
+        command = _cmd(t, params)
+        command = await sender.handle_command(command)
+        assert command.failure_reason.startswith("REJECTED_SURVEY_UNAVAILABLE"), t
+
+
+def test_start_survey_budget_covers_a_takeover(make_config):
+    from command_sender import SURVEY_TAKEOVER_WAIT_S, expected_duration_s
+    assert SURVEY_TAKEOVER_WAIT_S == 45.0
+    assert expected_duration_s(_cmd("START_SURVEY", START)) == 45.0
+    sender, _, _ = _sender(make_config, survey=FakeSurvey())
+    assert sender._cmd_timeout_s + 45.0 == 75.0
+
+
+@pytest.mark.parametrize("t", ["PROCESS_SURVEY_NOW"])
+def test_process_now_is_locked_while_a_site_moves(t):
+    from command_sender import SITE_MOVE_LOCKED_COMMAND_TYPES
+    assert t in SITE_MOVE_LOCKED_COMMAND_TYPES
+
+
+def test_main_hands_the_sender_the_queue_late_and_publishes_its_blocked_reason():
+    src = Path(main.__file__).read_text(encoding="utf-8")
+    assert "survey_queue=lambda: survey_queue[0]," in src
+    assert "connection.survey_queue_blocked = survey_queue[0].blocked_reason" in src
