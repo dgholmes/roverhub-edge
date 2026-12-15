@@ -423,6 +423,81 @@ async def test_a_bad_stats_line_never_breaks_the_status(rig):
     assert last.lidar_hz is None and last.covered_m2 == 0.0 and last.drift == "unknown"
 
 
+async def _stats(r, body):
+    r.procs[0].say({"stats": body})
+    for _ in range(50):
+        await asyncio.sleep(0.005)
+        if r.c.status.health is not None and r.c.status.covered_m2 == body.get("covered_m2", 0.0):
+            break
+
+
+async def test_the_survey_health_reaches_the_status_on_the_surveys_clock_with_words(rig):
+    r = rig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    # The child started 2 s into the survey: its 2968 s is the survey's 2970 s.
+    r.clock.t += 2972.0
+    await _stats(r, {"covered_m2": 5.0, "health_clock_s": 2970.0, "health": {
+        "level": "broken", "reason": "tracking_broken", "levelled": True, "legs_checked": True,
+        "speed_mps": 41.1, "broke_at_s": 2968.0, "kept_until_s": 2958.0, "slips": 1, "worst_slip_m": 80.0,
+        "last_slip_at_s": 2969.0}})
+    r.c._tick()
+    h = r.published[-1].health
+    assert (h.level, h.reason) == ("broken", "tracking_broken")
+    assert (h.broke_at_s, h.kept_until_s, h.last_slip_at_s) == (2970.0, 2960.0, 2971.0)
+    assert "49:30" in h.message and "49:20" in h.message
+
+
+async def test_a_broken_survey_stays_broken_when_its_reports_stop(rig):
+    r = rig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await _stats(r, {"covered_m2": 1.0, "health_clock_s": 60.0, "health": {
+        "level": "broken", "reason": "tracking_broken", "broke_at_s": 50.0, "kept_until_s": 40.0}})
+    r.clock.t += sc.HEALTH_STALE_S + 5
+    r.c._tick()
+    assert r.published[-1].health.level == "broken"
+
+
+async def test_health_reports_that_stop_read_unknown_never_ok(rig):
+    r = rig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await _stats(r, {"covered_m2": 1.0, "health_clock_s": 10.0, "health": {
+        "level": "ok", "levelled": True, "legs_checked": True, "slips": 0}})
+    r.c._tick()
+    assert r.published[-1].health.level == "ok" and r.published[-1].health.message is None
+    r.clock.t += sc.HEALTH_STALE_S + 1
+    r.c._tick()
+    h = r.published[-1].health
+    assert (h.level, h.reason) == ("unknown", "stale") and h.message
+
+
+async def test_a_bad_health_never_costs_the_other_stats(rig):
+    r = rig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    r.procs[0].say({"stats": {"covered_m2": 7.0, "health_clock_s": 1.0, "health": {"level": "grand", "slips": -2}}})
+    for _ in range(50):
+        await asyncio.sleep(0.005)
+        if r.c.status.covered_m2 == 7.0:
+            break
+    r.c._tick()
+    assert r.published[-1].covered_m2 == 7.0 and r.published[-1].health is None
+
+
+async def test_the_last_health_is_kept_after_stop(rig):
+    r = rig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await _stats(r, {"covered_m2": 1.0, "health_clock_s": 10.0, "health": {
+        "level": "warning", "reason": "height_drift", "levelled": True, "height_drift_m": 0.8,
+        "height_drift_at_s": 9.0}})
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1", save=True))
+    await settle(r.c, "done")
+    assert r.published[-1].health.reason == "height_drift"
+
+
 async def test_the_survey_records_without_a_live_map_child(rig):
     r = rig(spawn=False)
     await r.c.start(start_params())

@@ -142,6 +142,28 @@ nav stack runs. A count of 2 is the fault: only the query's own topics.
   The thresholds are first guesses from synthetic scans
   (`robot_bridge/tests/test_survey_map.py`); a crowd walking past lowers it
   like drift would.
+- **The map check** (`SurveyStatus.health`, schema 0.0.56,
+  `robot_bridge/survey_health.py`): whether the map is going bad **while the
+  robot still walks**. Added after the 2026-12-15 COEX survey, whose height
+  drifted metres across one hall and whose tracking broke for good 49:30 in,
+  found only when the build failed two hours later. The console shows it at
+  the top of the survey panel, and in the LiveOps survey strip:
+
+  | Shown | Means | Do |
+  |---|---|---|
+  | Tracking broke: stop and save now | The path ran away (`legs_check.find_break`'s rule live: > 8 m/s for 5 s). Latched | Stop & save: the rebuild keeps the survey up to 10 s before the break. Survey the rest as a new survey |
+  | Height drifting X m | The floor at a spot walked ≥ 60 s before reads ≥ 0.5 m off (along gravity-up, robot height removed). Latched at its worst | Under 1.5 m: finish this area, save, survey the rest anew. From 1.5 m: stop and save now |
+  | The lidar slipped X m | FAST-LIO2 against the leg odometry (`/foot_odom/data`), `legs_check.compare`'s 2 s rule, in the last 2 min | Walk slowly past features; if it repeats, save |
+  | The floor reads X m above/below where you started | ≥ 2 m from the start floor, no revisit needed | If no stairs or ramp: finish the area and save |
+  | Distances drifting X % | A 30 s window, lidar against legs (`legs_check`'s drift rule) | Walk past features |
+  | Map check not reporting | No health line for 5 s | Watch the map yourself |
+
+  Heights are the levelled path (the IMU's rest level, so the lidar mount's
+  ~20° pitch never counts) less the floor tracker's height under the sensor,
+  compared **at the same spot**, because a level 1° off tilts the whole floor
+  (1.7 m over 100 m) and a ramp is real. No leg odometry heard: slips are not
+  checked, the rest is. Thresholds are first choices from synthetic walks
+  (`robot_bridge/tests/test_survey_health.py`), not yet checked on a survey.
 - **Refused while recording:** walk to a point, Set position, start a
   mission, resume a run — `REJECTED_SURVEY_ACTIVE`. Nav2 is not running: the
   lidar is the survey's. Driving, standing, sitting, gestures, lights, speech

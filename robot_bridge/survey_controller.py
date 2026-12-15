@@ -156,6 +156,10 @@ DETECTION_HELD_STATES = BUSY_STATES
 
 SURVEY_SCRIPTS = ("env.sh", "start.sh", "stop.sh", "status.sh", "camera_bag.sh")
 STATUS_EVERY_S = 1.0
+# The survey's health (0.0.56, survey_health.py) arrives on the map child's
+# 1 s stats line; none for this long and it is "unknown" (stale), never left
+# reading "ok". A broken survey stays broken: the child may have died of it.
+HEALTH_STALE_S = 5.0
 # start.sh waits up to 20 s for /livox/lidar, plus the camera recorder's settle.
 START_TIMEOUT_S = 60.0
 # stop.sh: /map_save (timeout 60) plus ~15 s of stopping.
@@ -908,6 +912,8 @@ class SurveyController:
         self._params = None
         self._stamp: Optional[str] = None
         self._started_mono: Optional[float] = None
+        self._health_at: Optional[float] = None
+        self._health_warned = False
         self._task: Optional[asyncio.Task] = None
         self._map_child: Optional[MapChild] = None
         self._map_seq = 0
@@ -1106,6 +1112,7 @@ class SurveyController:
             self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
             self._stop_requested = None
             self._started_mono = None
+            self._health_at = None
             self._map_seq = 0
             self._status = self._schema.SurveyStatus(
                 robot_id=self.robot_id, site_id=self.site_id, state="starting",
@@ -1708,8 +1715,45 @@ class SurveyController:
             "path_length_m": _non_negative(stats.get("path_length_m")) or 0.0,
             "drift": drift if drift in ("good", "watch", "bad", "unknown") else "unknown",
         }
+        health = self._health_from(stats)
+        if health is not None:
+            update["health"] = health
+            self._health_at = self._clock()
         # Not published here: the 1 Hz tick carries it.
         self._status = self._status.model_copy(update=update)
+
+    def _health_from(self, stats: dict):
+        """The stats line's `health` as a SurveyHealth on the survey's clock,
+        with the bridge's words; None when there is none or it is not valid
+        (the rest of the line is used regardless)."""
+        model = getattr(self._schema, "SurveyHealth", None)
+        body = stats.get("health")
+        if model is None or not isinstance(body, dict) or self._started_mono is None:
+            return None
+        try:
+            import survey_health  # stdlib and survey_pipeline only
+            elapsed = max(0.0, self._clock() - self._started_mono)
+            child_now = float(stats.get("health_clock_s", elapsed))
+            body = survey_health.shift_times(body, elapsed - child_now)
+            body["message"] = survey_health.describe(body)
+            return model.model_validate(body)
+        except Exception as exc:  # noqa: BLE001 -- a bad health line costs only the health
+            if not self._health_warned:
+                self._health_warned = True
+                logger.warning("survey: the map child's health could not be used (%s)", exc)
+            return None
+
+    def _health_tick(self) -> None:
+        """No health for HEALTH_STALE_S: "unknown", not the last "ok"."""
+        health = self._status.health
+        if health is None or health.level == "broken" or self._health_at is None:
+            return
+        if self._clock() - self._health_at <= HEALTH_STALE_S or health.reason == "stale":
+            return
+        import survey_health
+        stale = health.model_copy(update={"level": "unknown", "reason": "stale"})
+        stale = stale.model_copy(update={"message": survey_health.describe(stale.model_dump())})
+        self._status = self._status.model_copy(update={"health": stale})
 
     # -- the 1 Hz tick and the guards --
     async def run(self, stop: asyncio.Event) -> None:
@@ -1731,6 +1775,7 @@ class SurveyController:
             return
         if self.state != "recording":
             return
+        self._health_tick()
         outputs = outputs_in(self.survey_dir(self._status.survey_id))
         self._set(bag_mb=dir_size_mb(outputs.lidar_bag, outputs.camera_bag))
         if self._stop_requested is not None:
