@@ -352,7 +352,6 @@ class QueueRunner:
         self._lock = asyncio.Lock()
         self._pending: List[str] = []
         self._refusal: Optional[Exception] = None
-        self._mine: Optional[str] = None
         self._idle_since: Optional[float] = clock()
         self._blocked: Optional[str] = None if setting.auto else "paused"
         self._seen = (setting.auto, self._blocked)
@@ -413,7 +412,6 @@ class QueueRunner:
         """Why the controller holds the queue, or None when it is idle. The
         runner's own run (or any processing) holds it without a reason."""
         if self._controller.idle:
-            self._mine = None
             return None
         state = getattr(self._controller, "state", None)
         return "surveying" if state in _SURVEYING_STATES else ""
@@ -459,8 +457,9 @@ class QueueRunner:
         self._block(None if auto else "paused")
 
     async def _start(self, survey_id: str) -> str:
-        """process_queued: "started", "skip" (failed it; try the next) or
-        "stop" (end the tick)."""
+        """process_queued: "started", "skip" (failed it; try the next),
+        "refused" (not now and not soon -- no pipeline, say; end the tick) or
+        "stop" (busy; end the tick)."""
         try:
             await self._controller.process_queued(survey_id)
         except Exception as exc:  # noqa: BLE001 -- sorted by its code below
@@ -472,10 +471,14 @@ class QueueRunner:
                 return "skip"
             if code != "REJECTED_SURVEY_BUSY":
                 logger.warning("survey queue: %s did not start: %s", survey_id, exc)
+                # A Process now is not retried every poll (it skips the wait):
+                # the operator heard the refusal in the ack.
+                self._pending = [s for s in self._pending if s != survey_id]
+                self._idle_since = None
+                return "refused"
             self._idle_since = None
             return "stop"
         logger.info("survey queue: processing %s", survey_id)
-        self._mine = survey_id
         self._pending = [s for s in self._pending if s != survey_id]
         self._idle_since = None
         self._blocked = None
@@ -534,8 +537,9 @@ class QueueRunner:
             outcome = await self._start(survey_id)
             if outcome == "started":
                 return {"queued_position": 0, "started": True}
-            if outcome == "skip":
-                # Marked failed; the ack says why, with the controller's code.
+            if outcome in ("skip", "refused"):
+                # Failed (skip) or not startable (refused): the ack says why,
+                # with the controller's code.
                 refusal = self._refusal
                 raise _rejected(getattr(refusal, "code", None) or "REJECTED_SURVEY_NO_RECORDING",
                                 str(refusal).split(": ", 1)[-1] or "it cannot be processed")

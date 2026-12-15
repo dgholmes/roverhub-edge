@@ -386,3 +386,23 @@ async def test_process_now_with_bad_params_fails_it_and_says_why(tmp_path):
         await rig.runner.process_now("a")
     assert refused.value.code == "REJECTED_INVALID_PARAMS"
     assert rig.store.read("a").state == "failed"
+
+
+async def test_a_process_now_the_controller_cannot_start_is_not_retried(tmp_path):
+    rig = Rig(tmp_path)
+    _recording(rig.root, rig.store, "a")
+    calls = []
+
+    async def refuse(survey_id):
+        calls.append(survey_id)
+        raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE", "no pipeline")
+
+    rig.controller.process_queued = refuse
+    rig.runner.set_auto(False)
+    with pytest.raises(SurveyRejected) as refused:
+        await rig.runner.process_now("a")
+    assert refused.value.code == "REJECTED_PIPELINE_UNAVAILABLE"
+    for t in (5.0, 10.0, 15.0):
+        await rig.at(t)
+    assert calls == ["a"]
+    assert rig.store.read("a").state == "queued"
