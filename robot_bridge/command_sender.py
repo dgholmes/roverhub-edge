@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from datetime import datetime
 from typing import Callable, List, Optional
@@ -470,6 +471,20 @@ def _move_site_files(site_id: str, restart_nav: Optional[Callable[[], object]] =
         except OSError:
             logger.exception("could not put the map choice back in %s", nav_map_choice.choice_path())
         raise
+    # The nav stack's env maps are .env's site's (nav_map_choice, THE ENV MAPS
+    # AFTER A MOVE): off away from it, on again back there. Before the nav
+    # restart, so the restarted stack reads it. Logged, never raised: the move
+    # has happened.
+    env_site_id = os.environ.get("SITE_ID", "site-dev")
+    reason = None if site_id == env_site_id else (
+        f"moved to site {site_id}: the maps in nav.env and NAV_MAP_ID in .env are site {env_site_id}'s, "
+        f"so none is used here until \"Use this map\" chooses one")
+    try:
+        nav_map_choice.set_env_maps_off(reason)
+    except OSError:
+        logger.exception("moving to site %s: could not %s %s -- the nav stack may start on site %s's maps "
+                         "until \"Use this map\"", site_id, "write" if reason else "remove",
+                         nav_map_choice.env_maps_off_path(), env_site_id)
     if restart_nav is None:
         logger.warning("moving to site %s: nav is off on this bridge, so its nav stack is not restarted -- if "
                        "roverhub-nav runs here, restart it so it drops the old site's map", site_id)

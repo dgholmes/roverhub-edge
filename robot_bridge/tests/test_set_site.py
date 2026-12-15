@@ -841,3 +841,39 @@ async def test_a_nav_goal_with_no_move_still_starts(make_config):
     await sender._nav_goto({"x_m": 1.0, "y_m": 2.0, "map_id": "map-lobby", "floor_id": "f1"}, "goal-1",
                            dispatch_epoch=adapter.motion_epoch, initiated_by="operator-1")
     assert nav.answers == [None]
+
+
+# ---- the nav stack's env maps after a move (2026-12-16) ------------------------------
+#
+# The bridge already ran no map at another site (config.py); nav_service.sh
+# did not know the robot had moved and fell back to nav.env's maps -- the old
+# site's. The move now tells it, with a marker beside the map choice.
+
+def test_a_move_away_from_the_env_site_turns_the_env_maps_off(monkeypatch):
+    monkeypatch.setenv("SITE_ID", HERE)
+    restarted = []
+    command_sender._move_site_files(THERE, lambda: restarted.append(nav_map_choice.env_maps_off()))
+    reason = nav_map_choice.env_maps_off()
+    assert reason is not None and THERE in reason and HERE in reason
+    # written before the nav stack restarts, so the restarted stack reads it
+    assert restarted == [reason]
+
+
+def test_a_move_back_to_the_env_site_turns_them_on_again(monkeypatch):
+    monkeypatch.setenv("SITE_ID", HERE)
+    command_sender._move_site_files(THERE)
+    assert nav_map_choice.env_maps_off() is not None
+    command_sender._move_site_files(HERE)
+    assert nav_map_choice.env_maps_off() is None
+    assert not os.path.lexists(nav_map_choice.env_maps_off_path())
+
+
+def test_the_marker_sits_beside_the_choice_file():
+    assert os.path.dirname(nav_map_choice.env_maps_off_path()) == os.path.dirname(nav_map_choice.choice_path())
+    assert os.path.basename(nav_map_choice.env_maps_off_path()) == "nav_map.elsewhere"
+
+
+def test_an_unreadable_marker_still_says_off():
+    path = nav_map_choice.env_maps_off_path()
+    os.makedirs(path)
+    assert nav_map_choice.env_maps_off() is not None

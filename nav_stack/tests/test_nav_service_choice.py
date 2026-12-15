@@ -479,3 +479,58 @@ def test_nav_cloud_pcd_still_wins_over_the_maps_own_cloud(tmp_path, stubs):
     assert r.returncode == 0, r.stdout + r.stderr
     got = _finder_args(r)
     assert len(got) == 1 and got[0].endswith("srv/localisation_cloud.pcd"), got
+
+
+# ---- after a site move: the env file's maps are the old site's (2026-12-16) --------
+#
+# COEX, 2026-12-16: rover-jetson was moved from the office to COEX. SET_SITE
+# cleared the map choice and the bridge rightly ran no map, but this script,
+# finding no choice, fell back to nav.env's maps -- the office grid and the
+# office localisation cloud -- and the cloud localiser searched the office at
+# COEX for an hour. A site move now leaves a marker (nav_map_choice.
+# env_maps_off_path); with it and no choice, the env file's maps do not apply.
+
+def _env_with_cloud(maps):
+    return _env(maps) + f"NAV_LOCALISER=cloud\nNAV_CLOUD_PCD={_bash_path(maps / 'cloud.pcd')}\n"
+
+
+def _marker(tmp_path):
+    return tmp_path / ".local" / "state" / "roverhub" / "nav_map.elsewhere"
+
+
+@needs_bash
+def test_after_a_site_move_the_env_files_maps_are_not_used(tmp_path, stubs):
+    old = _maps(tmp_path, "old")
+    (old / "cloud.pcd").write_text("not a cloud")
+    marker = _marker(tmp_path)
+    marker.parent.mkdir(parents=True)
+    marker.write_text("moved to site coex; nav.env's maps are site-dev's\n")
+    r = _run(tmp_path, stubs, _env_with_cloud(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no map yet" in r.stdout, r.stdout
+    assert "then after" not in r.stdout, r.stdout
+    assert "moved to site coex" in r.stdout, r.stdout
+
+
+@needs_bash
+def test_after_a_site_move_a_choice_there_is_used(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    marker = _marker(tmp_path)
+    marker.parent.mkdir(parents=True)
+    marker.write_text("moved to site coex\n")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = _launch_args(r.stdout)
+    assert any(a.endswith("new/loc.yaml") for a in args), args
+    assert not any("old/" in a for a in args), args
+
+
+@needs_bash
+def test_an_unreadable_marker_still_keeps_the_env_files_maps_off(tmp_path, stubs):
+    old = _maps(tmp_path, "old")
+    marker = _marker(tmp_path)
+    marker.mkdir(parents=True)  # a directory: exists, cannot be read as a file
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no map yet" in r.stdout and "then after" not in r.stdout, r.stdout

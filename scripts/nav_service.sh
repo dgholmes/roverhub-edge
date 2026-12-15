@@ -212,9 +212,28 @@ print(d["floor_index"])
 ' "$NAV_MAP_CHOICE_FILE"
 }
 
-# With a choice file: its maps over the env file's (header). Without: nothing.
+# After "Move to site" (2026-12-16): the env file's maps are the old site's.
+# robot_bridge/nav_map_choice.py writes this marker beside the choice file while
+# the robot is away from .env's SITE_ID; with it and no choice, no map runs and
+# the unit waits for "Use this map". One that exists but cannot be read still
+# counts (fail closed, like the bridge's hold).
+NAV_ENV_MAPS_OFF_FILE="$(dirname "$NAV_MAP_CHOICE_FILE")/nav_map.elsewhere"
+
+# With a choice file: its maps over the env file's (header). Without: nothing,
+# unless a site move turned the env file's maps off.
 load_map_choice() {
-    [ -f "$NAV_MAP_CHOICE_FILE" ] || return 0
+    if [ ! -f "$NAV_MAP_CHOICE_FILE" ]; then
+        if [ -e "$NAV_ENV_MAPS_OFF_FILE" ] || [ -L "$NAV_ENV_MAPS_OFF_FILE" ]; then
+            local why=""
+            [ -f "$NAV_ENV_MAPS_OFF_FILE" ] && why="$(head -c 400 "$NAV_ENV_MAPS_OFF_FILE" 2>/dev/null | tr -d '\r\n')"
+            say "the maps in $NAV_ENV_FILE are not used: ${why:-the robot moved to another site ($NAV_ENV_MAPS_OFF_FILE)}"
+            NAV_MAP_YAML=""
+            NAV_PLANNING_YAML=""
+            NAV_CLOUD_PCD=""
+            export NAV_MAP_YAML NAV_PLANNING_YAML NAV_CLOUD_PCD
+        fi
+        return 0
+    fi
     local out lines
     out="$(read_map_choice 2>&1)" \
         || refuse "the map choice $NAV_MAP_CHOICE_FILE cannot be used (${out:-python3 failed}) -- use the map again from the console, or delete the file to go back to the maps in $NAV_ENV_FILE"

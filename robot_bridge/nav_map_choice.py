@@ -162,6 +162,48 @@ def release_hold() -> None:
     _fsync_directory(os.path.dirname(where) or ".")
 
 
+def env_maps_off_path() -> str:
+    """nav_map.elsewhere, beside the choice file: present while the robot is
+    at a site other than .env's SITE_ID (THE ENV MAPS AFTER A MOVE)."""
+    return os.path.join(os.path.dirname(choice_path()) or ".", "nav_map.elsewhere")
+
+
+def env_maps_off() -> Optional[str]:
+    """Why the env files' maps do not apply here, or None when they do.
+
+    THE ENV MAPS AFTER A MOVE (2026-12-16). nav.env's maps (and .env's
+    NAV_MAP_ID) are .env's site's. config.py already gives the bridge no map
+    at another site, but nav_service.sh cannot see the site, and with no
+    choice it fell back to nav.env's: at COEX, rover-jetson's cloud localiser
+    searched the office's cloud for an hour. So "Move to site" writes this
+    marker away from .env's site and removes it back there; with it and no
+    choice, nav_service.sh runs no map and waits for "Use this map". Like the
+    hold, one that exists but cannot be read still says off. Never raises."""
+    where = env_maps_off_path()
+    if not os.path.lexists(where):
+        return None
+    try:
+        with open(where, "rb") as handle:
+            text = handle.read().decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return f"the marker {where} exists but cannot be read ({exc.strerror or exc})"
+    return text or f"the marker {where} exists"
+
+
+def set_env_maps_off(reason: Optional[str]) -> None:
+    """Write the marker with `reason` (fsynced), or remove it for None.
+    Raises OSError."""
+    where = env_maps_off_path()
+    if reason is not None:
+        _replace(where, (reason.strip() + "\n").encode("utf-8"))
+        return
+    try:
+        os.remove(where)
+    except FileNotFoundError:
+        return
+    _fsync_directory(os.path.dirname(where) or ".")
+
+
 def read_bytes(path: Optional[str] = None) -> Optional[bytes]:
     """The file's bytes exactly, or None when there is none: what a failed
     switch puts back (a broken file is put back broken, not removed)."""
