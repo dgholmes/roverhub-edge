@@ -108,7 +108,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import legs_check, mcap_lite, retention, sources
-from .common import (PipelineError, STAGE_LEGS_CHECK, STAGE_REBUILD, STAGE_REBUILD_AGAIN,
+from .common import (PipelineError, STAGE_BREAK_CHECK, STAGE_LEGS_CHECK, STAGE_REBUILD, STAGE_REBUILD_AGAIN,
                      STAGE_REBUILD_SAVE)
 from .config import PipelineConfig, RebuildOptions
 from .fastlio import ENV_SCRIPT, save_fastlio_map
@@ -140,6 +140,7 @@ FASTLIO_STOP_S = 5.0
 LEFTOVER_STOP_S = 5.0
 # Attempt 1 fills this much of the rebuild's progress; a retry the rest.
 FIRST_ATTEMPT_SHARE = 0.9
+CUT_START_SLACK_S = 5.0
 
 ProgressFn = Callable[[str, float], Awaitable[None]]
 
@@ -516,8 +517,11 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                       recorder_wait_s: float = RECORDER_READY_S,
                       settle_s: float = SETTLE_AFTER_PLAY_S,
                       save=save_fastlio_map, poll_s: float = POLL_S,
-                      watch: Optional[RebuildWatch] = None) -> dict:
-    """One replay at `rate`. Returns its record: rate, poses, scans, ratio,
+                      watch: Optional[RebuildWatch] = None,
+                      stop_at_s: Optional[float] = None) -> dict:
+    """One replay at `rate`; of the recording's first `stop_at_s` seconds only
+    when that is given (THE BREAK: the player is stopped there, `scans` and
+    `bag_seconds` are that part's). Returns its record: rate, poses, scans, ratio,
     kept_up, wall_s, problem (None, or what went wrong), `retry` (it ran to
     the end, or ran out of time, but fell behind: a slower run may keep up)
     and `preview` (a preview map watched it)."""
@@ -538,6 +542,9 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
     logs = {role: out / "{}-{}.log".format(role, number) for role in ("fastlio", "recorder", "player")}
     problem: Optional[str] = None
     retry = False
+    cut_here = False
+    if stop_at_s is not None:
+        record["stop_at_s"] = round(float(stop_at_s), 1)
     try:
         procs["fastlio"] = await system.spawn(plan.wrap(plan.fastlio()), renv, logs["fastlio"])
         procs["recorder"] = await system.spawn(plan.wrap(plan.recorder()), renv, logs["recorder"])
@@ -569,6 +576,15 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                         procs["fastlio"].returncode, logs["fastlio"])
                     break
                 elapsed = clock() - played_from
+                if stop_at_s is not None and elapsed * rate >= stop_at_s:
+                    # The clock started before the player had opened the bag,
+                    # so this stops a little early: the safe side of a break.
+                    system.signal(procs["player"].pid, _sig("SIGINT"))
+                    if not await _wait(procs["player"], PLAYER_STOP_S):
+                        system.signal(procs["player"].pid, _sig("SIGKILL"))
+                        await _wait(procs["player"], 2.0)
+                    cut_here = True
+                    break
                 if clock() - started > timeout_s:
                     problem = "the rebuild did not finish in {:.0f} min".format(timeout_s / 60)
                     retry = True
@@ -578,7 +594,7 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 await _tell_watch(watch, "attempt_progress", number, played)
                 await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
                              lo + (hi - lo) * min(fraction, 1.0))
-            if problem is None and procs["player"].returncode not in (0, None):
+            if problem is None and not cut_here and procs["player"].returncode not in (0, None):
                 problem = "ros2 bag play failed (exit {}; see {})".format(
                     procs["player"].returncode, logs["player"])
             if problem is None:
@@ -653,6 +669,20 @@ class _Legs:
         self.recording: Optional[legs_check.Recording] = None
         self.read_error: Optional[str] = None
         self.checks: Dict[int, legs_check.Check] = {}
+        self.live: Optional[legs_check.Check] = None
+
+    async def live_break(self) -> Optional[Dict[str, Any]]:
+        """Where the LIVE path ran away (legs_check.find_break), or None. Read
+        before the first attempt: what broke FAST-LIO2 live is in the recording
+        and breaks the replay at the same place (2026-12-15: both left the
+        building 49:30 in), so the replay stops short of it. Needs no legs;
+        with them, the break is put where the two first disagreed."""
+        recording = await self._recording()
+        if recording is None or len(recording.live) < 2:
+            return None
+        if self.enabled and recording.legs is not None:
+            self.live = await asyncio.to_thread(legs_check.compare, recording.live, recording, "live")
+        return await asyncio.to_thread(legs_check.find_break, recording.live, self.live)
 
     async def _recording(self) -> Optional[legs_check.Recording]:
         if self.recording is None and self.read_error is None:
@@ -721,7 +751,8 @@ class _Legs:
         recording = await self._recording()
         live = None
         if recording is not None and recording.legs is not None and len(recording.live) >= 2:
-            live = await asyncio.to_thread(legs_check.compare, recording.live, recording, "live")
+            live = self.live or await asyncio.to_thread(
+                legs_check.compare, recording.live, recording, "live")
             legs_check.save(self.plan.out / "legs-live.json", live)
         if used is not None:
             chosen = self.checks.get(int(used["attempt"]))
@@ -856,10 +887,27 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 raise PipelineError("the recording has no lidar scans to rebuild from")
             rate = float(options.rate)
             legs = _Legs(bag_file, plan, enabled=options.legs_check)
+            await tell(STAGE_BREAK_CHECK, 0.0)
+            cut = await legs.live_break()
+            stop_at_s: Optional[float] = None
+            if cut is not None and seconds > 0:
+                # THE BREAK: replay only what came before it. The expected
+                # scans leave out CUT_START_SLACK_S, which the player spends
+                # opening the bag while the clock that stops it already runs.
+                stop_at_s = float(cut["cut_s"])
+                whole = scans
+                scans = max(int(scans * max(stop_at_s - CUT_START_SLACK_S, 1.0) / seconds), 1)
+                record["cut"] = dict(cut, whole_scans=whole, whole_seconds=round(seconds, 1))
+                record.update({"scans": scans, "bag_seconds": round(stop_at_s, 1)})
+                seconds = stop_at_s
+                _log_line(survey_dir, "the live path broke {} into the survey ({:.0f} m/s and "
+                          "never back): rebuilding only the first {:.1f} min ({:,} of {:,} "
+                          "scans)".format(cut["at"], cut["speed_mps"], stop_at_s / 60, scans, whole))
             for number in (1, 2):
                 attempt = await run_attempt(plan, options, rate, number, scans, seconds, tell, system,
                                             env=env, clock=clock, recorder_wait_s=recorder_wait_s,
-                                            settle_s=settle_s, save=save, poll_s=poll_s, watch=watch)
+                                            settle_s=settle_s, save=save, poll_s=poll_s, watch=watch,
+                                            stop_at_s=stop_at_s)
                 record["attempts"].append(attempt)
                 _log_line(survey_dir, "attempt {} at rate {}: {:,} poses for {:,} scans ({:.1%}), "
                           "{}, {:.0f} s{}".format(
@@ -923,6 +971,9 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 record["warning"] += ". " + record["legs_warning"]
         elif record.get("legs_warning"):
             record["warning"] = record["legs_warning"]
+        if record.get("cut") and record["used"] == sources.REBUILT:
+            broke = legs_check.describe_break(record["cut"], kept=True)
+            record["warning"] = broke + (". " + record["warning"] if record.get("warning") else "")
         record["wall_s"] = round(clock() - started, 1)
         record["finished_at"] = _now()
         sources.write_record(survey_dir, record)

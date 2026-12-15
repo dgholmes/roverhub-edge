@@ -118,6 +118,10 @@ LIDAR_TOPIC = "/livox/lidar"
 ODOM_TOPIC = "/Odometry"
 
 
+def _mmss(seconds: float) -> str:
+    return "{} min".format(int(seconds // 60)) if seconds >= 120 else "{:.0f} s".format(seconds)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -328,6 +332,10 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
             "used", "kept_up", "rate", "poses", "scans", "wall_s") if k in record}
         if record.get("warning") and inputs.source == sources.LIVE and source != sources.LIVE:
             result.warnings.append(str(record["warning"]))
+        if record.get("cut") and inputs.source == sources.REBUILT:
+            # THE BREAK (rebuild.py): the map is the recording up to it.
+            result.details["cut"] = record["cut"]
+            result.warnings.append(legs_check.describe_break(record["cut"], kept=True))
 
     # 2. the path walked
     progress(STAGE_TRACK)
@@ -363,6 +371,24 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     # the run.
     progress(STAGE_REPLAY)
     _replay_stage(survey_dir, params, config, client, result, inputs, record)
+
+    # 2c. a path that ran away (legs_check.find_break): its map holds scans
+    # drawn kilometres from the building, which no later step can use -- the
+    # floor search wanted 1.75 TiB and the cloud refused the 400 MB sent for a
+    # "floor tilted 69.4 deg" (2026-12-15). The rebuild stops short of a break
+    # in the live path, so this is the live fallback, or a rebuild from before
+    # it did. After the replay on purpose: Watch replay shows where it broke.
+    broke = legs_check.find_break(
+        [(int(s), tuple(map(float, p))) for s, p in zip(traj.stamps, traj.positions, strict=True)],
+        legs_check.from_json(_read_json(work / "legs_check.json") or {"available": False, "why": ""}))
+    if broke is not None:
+        result.details["break"] = broke
+        _log("survey {}: the {} path broke {} in; nothing is uploaded".format(
+            survey_id, inputs.source, broke["at"]))
+        raise PipelineError(
+            "{}. The recording is kept on the robot, and its first {} are good: run `python -m "
+            "survey_pipeline rebuild {} --fresh` and then `process` to map that part".format(
+                legs_check.describe_break(broke, kept=False), _mmss(broke["cut_s"]), survey_dir))
 
     # 3. the map as x,y,z
     progress(STAGE_CLOUD)

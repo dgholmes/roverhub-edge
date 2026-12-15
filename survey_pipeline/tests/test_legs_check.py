@@ -271,7 +271,7 @@ def test_the_pipeline_uses_the_rebuilds_own_comparison(tmp_path):
 # as the rebuild's acceptance test
 # --------------------------------------------------------------------------
 
-from test_rebuild import FakeSystem, _config, _rebuild  # noqa: E402
+from test_rebuild import SIGINT, FakeSystem, _config, _rebuild  # noqa: E402
 
 SCANS = int(DURATION * 10)
 
@@ -376,3 +376,93 @@ def test_a_bag_without_legs_changes_nothing(tmp_path):
     record = _record(sdir)
     assert outcome.used == "rebuild" and len(record["attempts"]) == 1 and outcome.warning is None
     assert record["legs"]["used"]["available"] is False and record["legs"]["live"] is None
+
+
+# --------------------------------------------------------------------------
+# a path that breaks and never comes back (2026-12-15, COEX)
+# --------------------------------------------------------------------------
+# 49:30 into a 60 min survey FAST-LIO2's path left the building and was 600 km
+# away by the end. The rebuild replayed all 60 minutes twice (3 h), the cloud
+# then refused the map for a "floor tilted 69.4 deg", and the first 49 minutes
+# -- which were good -- were thrown away with the rest.
+
+def runaway(t, x, y):
+    """From 100 s the path accelerates away: 10 m/s after one second, 500 m/s at the end."""
+    if t < 100:
+        return x, y
+    return x + 5.0 * (t - 100) ** 2, y
+
+
+class FastClock:
+    """A clock that runs `step` seconds every time it is read."""
+
+    def __init__(self, step=5.0):
+        self.now, self.step = 0.0, step
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+
+def test_a_path_that_runs_away_is_a_break_with_when_it_began(tmp_path):
+    sdir = write_survey(tmp_path, live_error=runaway)
+    recording = lc.read_recording(sdir / "bag" / "bag_0.mcap")
+    live = lc.compare(recording.live, recording, "live")
+    found = lc.find_break(recording.live, live)
+    assert found is not None
+    assert 97.0 <= found["at_s"] <= 101.0                    # where the legs first disagreed
+    assert found["cut_s"] == pytest.approx(found["at_s"] - lc.BREAK_MARGIN_S)
+    assert found["speed_mps"] > lc.BREAK_SPEED_MPS
+    assert "1:3" in found["at"] or "1:4" in found["at"]      # mm:ss into the survey
+
+
+def test_without_the_legs_the_break_is_put_earlier_to_be_safe(tmp_path):
+    found = lc.find_break(lio_poses(runaway))
+    assert found is not None
+    assert found["at_s"] <= 100.0 and found["cut_s"] <= 90.0
+
+
+def test_a_slide_or_a_clean_path_is_not_a_break():
+    assert lc.find_break(lio_poses()) is None
+    assert lc.find_break(lio_poses(slide)) is None           # 6 m in 10 s: the map is doubled, not gone
+    assert lc.find_break([]) is None
+
+
+def test_the_rebuild_stops_at_the_break_and_says_what_is_missing(tmp_path):
+    sdir = write_survey(tmp_path, live_error=runaway)
+    recording = lc.read_recording(sdir / "bag" / "bag_0.mcap")
+    cut = lc.find_break(recording.live, lc.compare(recording.live, recording, "live"))["cut_s"]
+    good = lio_poses()[:int(cut * 10)]
+    system = PathSystem([good], play_s=None)                 # the player would run to the end
+    outcome, _ = _rebuild(sdir, _config(tmp_path), system, clock=FastClock())
+    record = _record(sdir)
+    assert record["cut"]["cut_s"] == pytest.approx(cut)
+    assert len(record["attempts"]) == 1
+    attempt = record["attempts"][0]
+    assert attempt["scans"] == pytest.approx(SCANS * cut / DURATION, abs=60)   # only what was played
+    assert attempt["kept_up"] is True and attempt["problem"] is None
+    player = next(p for p in system.spawned if p.role == "player")
+    assert (player.pid, SIGINT, True) in system.signals      # stopped, not left to play the rest
+    assert outcome.used == "rebuild"
+    assert "broke" in outcome.warning and "survey the rest again" in outcome.warning.lower()
+    assert record["legs"]["used"]["agrees"] is True
+    log = (sdir / "pipeline" / "pipeline.log").read_text()
+    assert "broke" in log and "only the first" in log
+
+
+def test_a_broken_path_never_reaches_the_upload(tmp_path):
+    """No rebuild (it is off, or it failed): the live map holds the runaway's
+    points, kilometres away. Say so; do not send it."""
+    from fake_backend import FakeBackend
+    from survey_pipeline.config import PipelineConfig, RebuildOptions
+    sdir = write_survey(tmp_path, live_error=runaway)
+    with FakeBackend() as backend:
+        config = PipelineConfig(cloud_api_url=backend.url, site_id="s", robot_id="r",
+                                survey_root=tmp_path, nice=0, job_poll_s=0.01,
+                                http_timeout_s=10.0, rebuild=RebuildOptions(enabled=False))
+        result = pipeline.run_process(sdir, {"survey_id": "srv-legs", "name": "Hall",
+                                             "floor_index": 0, "map_id": None}, config)
+        assert not backend.uploads
+    assert result.map_id is None
+    assert "lidar tracking broke" in result.error and "1:" in result.error
+    assert "tilted" not in result.error

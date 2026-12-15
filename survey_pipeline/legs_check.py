@@ -79,6 +79,12 @@ MIN_SCALE_WINDOWS = 20
 FOOT_HZ = 20.0             # keep this many leg poses a second (the topic runs ~200 Hz)
 IMU_REST_S = 1.0
 MIN_WINDOWS = 10
+# A break: the path runs away and the map after it is lost (see find_break).
+BREAK_SPEED_MPS = 8.0      # the robot's top speed is under 4 m/s; the corridor slides were 2-4 m/s
+BREAK_MIN_S = 5.0          # this fast for this long: 40 m and more, no slide does that
+BREAK_MARGIN_S = 10.0      # the map is cut this long before the break began
+BREAK_NO_LEGS_MARGIN_S = 20.0   # more, when the legs cannot say when it began
+BREAK_MIN_KEEP_S = 30.0    # a break in the first seconds leaves nothing worth a map
 
 
 # --------------------------------------------------------------------------
@@ -547,6 +553,90 @@ def describe(check: Check, what: str = "the map's path") -> Optional[str]:
                          worst["max_m"], "longer" if longer else "shorter", worst["percent"] or 0,
                          "stretched" if longer else "shortened").replace("  ", " "))
     return ". ".join(parts) + ". Check the map there before you activate it"
+
+
+def find_break(poses: Sequence[tuple], check: Optional[Check] = None) -> Optional[Dict[str, Any]]:
+    """Where FAST-LIO2's path ran away, or None.
+
+    WHY. A slip (above) leaves part of the map shifted; a break loses
+    everything after it. On 2026-12-15 (COEX, a 60 min survey) the path left
+    the building 49:30 in and was 600 km away at the end: FAST-LIO2 does not
+    come back from that, live or replayed, and every scan after it is drawn
+    kilometres from the building. Nothing stopped for it: the rebuild replayed
+    the whole hour twice, and the cloud refused the result for its "floor".
+
+    WHAT. The first time the path moves faster than BREAK_SPEED_MPS for
+    BREAK_MIN_S in a row (1 s steps, straight-line, in 3-D so a path leaving
+    through the floor counts). When `check` (the same path against the legs)
+    has a slip running into that moment, the break began where the slip did;
+    without the legs it is put BREAK_NO_LEGS_MARGIN_S earlier. Times are
+    seconds since the path's first pose:
+
+      at_s       when it began          at        the same, as m:ss
+      cut_s      at_s - BREAK_MARGIN_S: a map of the recording up to here is sound
+      speed_mps  the fastest second of the run that gave it away
+      of_s       the path's length
+    None too when cut_s would leave under BREAK_MIN_KEEP_S: there is no map to save.
+    """
+    rows = sorted(poses, key=lambda p: p[0])
+    if len(rows) < 2:
+        return None
+    t0 = rows[0][0]
+    times = [(r[0] - t0) / 1e9 for r in rows]
+    end = times[-1]
+    # One position a second (the pose at or after each whole second).
+    marks: List[Tuple[float, Tuple[float, float, float]]] = []
+    i, second = 0, 0.0
+    while second <= end:
+        while times[i] < second:
+            i += 1
+        marks.append((times[i], rows[i][1]))
+        second += 1.0
+    run_start: Optional[int] = None
+    fastest = 0.0
+    found: Optional[Tuple[float, float]] = None
+    for k in range(1, len(marks)):
+        dt = marks[k][0] - marks[k - 1][0]
+        speed = math.dist(marks[k][1], marks[k - 1][1]) / dt if dt > 0 else 0.0
+        if not speed > BREAK_SPEED_MPS and math.isfinite(speed):
+            run_start, fastest = None, 0.0
+            continue
+        if run_start is None:
+            run_start = k - 1
+        fastest = max(fastest, speed) if math.isfinite(speed) else float("inf")
+        if marks[k][0] - marks[run_start][0] >= BREAK_MIN_S:
+            found = (marks[run_start][0], fastest)
+            break
+    if found is None:
+        return None
+    began, fastest = found
+    at = began - BREAK_NO_LEGS_MARGIN_S
+    if check is not None and check.available:
+        slips = [s for s in check.stretches if s.get("kind", "slip") == "slip"
+                 and s["start_s"] <= began + WINDOW_S and s["end_s"] >= began - MERGE_GAP_S]
+        if slips:
+            at = min(began, min(float(s["start_s"]) for s in slips))
+        else:
+            at = began - WINDOW_S
+    at = max(at, 0.0)
+    cut = at - BREAK_MARGIN_S
+    if cut < BREAK_MIN_KEEP_S:
+        return None
+    return {"at_s": round(at, 1), "at": _mmss(at), "cut_s": round(cut, 1),
+            "speed_mps": round(min(fastest, 1e9), 1), "of_s": round(end, 1)}
+
+
+def describe_break(found: Dict[str, Any], kept: bool) -> str:
+    """The operator's words for a break. `kept`: a map of the part before it was made."""
+    lost_min = max((float(found["of_s"]) - float(found["cut_s"])) / 60.0, 0.0)
+    if kept:
+        return ("The lidar tracking broke {} into the survey and did not recover, so the map "
+                "holds only the first {} of it: the last {:.0f} min of walking are not in the "
+                "map. Survey the rest again as its own survey".format(
+                    found["at"], _mmss(found["cut_s"]), lost_min))
+    return ("the lidar tracking broke {} into the survey and did not recover (the path left at "
+            "{:.0f} m/s), so what was mapped after that is not where it is drawn and no map can "
+            "be made from the whole recording".format(found["at"], found["speed_mps"]))
 
 
 def save(path: Path, check: Check) -> None:
