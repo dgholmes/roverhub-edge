@@ -263,7 +263,8 @@ def _loop_close(args) -> int:
 
     overrides = {key: value for key, value in (
         ("min_gap_m", args.min_gap), ("radius_m", args.radius), ("keyframe_m", args.keyframe),
-        ("max_height_change_m", args.max_height_change)) if value is not None}
+        ("max_height_change_m", args.max_height_change), ("min_overlap", args.min_overlap),
+        ("max_rmse_m", args.max_rmse)) if value is not None}
     try:
         record = loop_close(args.survey_dir.expanduser(), Options(**overrides), fresh=args.fresh)
     except PipelineError as error:
@@ -309,6 +310,10 @@ def main(argv: Optional[list] = None) -> int:
     lc.add_argument("--keyframe", type=float, help="a keyframe every this many metres (1)")
     lc.add_argument("--max-height-change", type=float,
                     help="a revisit moving height more than this (m) is another floor (3)")
+    lc.add_argument("--min-overlap", type=float,
+                    help="share of a revisit's points that must land within 0.25 m (0.5)")
+    lc.add_argument("--max-rmse", type=float,
+                    help="largest point-to-plane RMSE (m) of a revisit kept as a loop (0.06)")
     b = sub.add_parser("rebuild", help="rebuild the map from the recording (FAST-LIO2 on the bag)")
     b.add_argument("survey_dir", type=Path)
     b.add_argument("--rate", type=float, help="ros2 bag play --rate (default SURVEY_REBUILD_RATE, 1.0)")

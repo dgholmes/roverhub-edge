@@ -47,6 +47,7 @@ import shutil
 import struct
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +72,10 @@ ODOMETRY_SIGMAS = (math.radians(0.3), math.radians(0.3), math.radians(0.1), 0.02
 LOOP_SIGMAS = (math.radians(0.3), math.radians(0.3), math.radians(0.3), 0.03, 0.03, 0.03)
 PRUNE_ROUNDS = 20
 FLUSH_POINTS = 4_000_000
+# A keyframe's raw points are voxelised whenever this many are waiting: a
+# robot standing still for minutes adds scans to one keyframe all that time.
+KEYFRAME_FLUSH_POINTS = 1_000_000
+SUBMAP_CACHE = 64
 MAX_LOOPS_LISTED = 200
 
 
@@ -362,7 +367,7 @@ def keyframe_clouds(bag_file: Path, traj, sb, kf_index: np.ndarray, kf_poses: Li
     kf_t = traj.stamps[kf_index]
     bounds = (kf_t[:-1] + kf_t[1:]) // 2
     clouds: List[np.ndarray] = [np.zeros((0, 3)) for _ in kf_index]
-    current, pending = -1, []
+    current, pending, waiting = -1, [], 0
 
     def close(k):
         if k >= 0 and pending:
@@ -378,7 +383,13 @@ def keyframe_clouds(bag_file: Path, traj, sb, kf_index: np.ndarray, kf_poses: Li
             if len(clouds[k]):      # back to a closed keyframe (a scan out of order)
                 pending.append(clouds[k] @ kf_poses[k][:3, :3].T + kf_poses[k][:3, 3])
             current = k
+            waiting = 0
         pending.append(world)
+        waiting += len(world)
+        if waiting >= KEYFRAME_FLUSH_POINTS:     # standing still: keep it bounded
+            close(current)
+            pending = [clouds[current] @ kf_poses[current][:3, :3].T + kf_poses[current][:3, 3]]
+            waiting = len(pending[0])
     close(current)
     return clouds
 
@@ -561,11 +572,15 @@ def loop_close(survey_dir: Path, options: Optional[Options] = None, fresh: bool 
                            options.radius_m, options.min_gap_m))
 
     clouds = keyframe_clouds(bag_file, traj, sb, kf_index, poses, options.submap_voxel_m)
-    submaps: Dict[int, np.ndarray] = {}
+    submaps: "OrderedDict[int, np.ndarray]" = OrderedDict()
 
     def submap(k: int) -> np.ndarray:
-        if k not in submaps:
+        if k in submaps:
+            submaps.move_to_end(k)
+        else:
             submaps[k] = _submap(k, clouds, poses, options.neighbours, options.submap_voxel_m)
+            if len(submaps) > SUBMAP_CACHE:
+                submaps.popitem(last=False)
         return submaps[k]
 
     loops: List[Tuple[int, int, np.ndarray]] = []

@@ -117,7 +117,8 @@ rsync -a rover@<jetson>:~/surveys/<id>/ ~/surveys/<id>/ --exclude pipeline/repla
 
 cd roverhub-edge
 ~/venvs/loopclose/bin/python -m survey_pipeline loop-close ~/surveys/<id>
-#   --min-gap 15 --radius 3 --keyframe 1 --max-height-change 3   (the defaults)
+#   --min-gap 15 --radius 3 --keyframe 1 --max-height-change 3
+#   --min-overlap 0.5 --max-rmse 0.06                            (the defaults)
 #   --fresh to redo it; exit 1 with "FAILED: <why>" when it refuses
 ```
 
@@ -140,7 +141,10 @@ included. Scaled to the 13 GB COEX bag that is roughly 12–15 minutes. Memory i
 - the redrawn map, at 0.1 m voxels;
 - `np.unique` while merging (in 4-million-point flushes).
 
-For a hall-sized survey, expect 1–3 GB. Use `--keyframe 2` if it is tight.
+A keyframe's raw points are voxelised every million points, so a long standstill
+stays bounded, and at most 64 registration submaps are cached. For a
+hall-sized survey, expect 1–3 GB; this is a guess from those bounds, not a
+measurement. Use `--keyframe 2` if memory is tight.
 
 ## 4. Limits
 
@@ -149,6 +153,17 @@ For a hall-sized survey, expect 1–3 GB. Use `--keyframe 2` if it is tight.
   floor returns, which reach 20 m and more, can still land on a corrected
   floor nearby. The synthetic test shows exactly this at the far end of an
   out-and-back walk.
+- **Steady drift is harder than the tests' main case.** When FAST-LIO2 drifts
+  steeply all along the walk, each keyframe's own submap is smeared by the
+  drift inside it. On the synthetic room, 2 m of rise over a 20 m walk
+  (0.1 m per metre) closed only 2 of 10 revisits: point-to-plane RMSE sat at
+  0.06–0.073 m against the 0.06 m gate, and 0.15–0.26 m of error was left
+  in the path. Real drift is far gentler, about 0.002–0.005 m per metre over
+  a long walk, so submaps should be crisp. If `loop_list` shows many
+  revisits rejected as "do not fit closely" with RMSE just over the gate,
+  try `--max-rmse 0.08`. The test with metres of drift puts the drift where
+  the robot is away; only the moderate-drift test checks the written
+  `map.pcd` itself for one floor.
 - **Height drift versus pitch drift.** A loop says the two ends of a stretch
   are at one height. It does not say whether the stretch rose steadily or
   tilted. The graph picks the least-squares mix.
@@ -161,9 +176,12 @@ For a hall-sized survey, expect 1–3 GB. Use `--keyframe 2` if it is tight.
   `loop_list` on the first real run before trusting the defaults.
 - **The replay is not updated.** The survey replay still shows the live (or
   rebuilt) take, not the loop-closed path.
-- **Multi-floor.** A revisit after a staircase is accepted only when the
-  height it moves is 3 m or less. In a building with low storeys, set
-  `--max-height-change` below the storey height.
+- **The 3 m height gate cuts both ways.** A revisit that drifted more than
+  3 m is refused as "another floor": raise `--max-height-change` for it. A
+  real floor above, 3 m or less away at the same x,y, could be merged with
+  this one; the height-flattened starting guess makes that easier. In a
+  building with low storeys, set `--max-height-change` below the storey
+  height, and check `loop_list`'s `height_moved_m`.
 
 ## Checks
 

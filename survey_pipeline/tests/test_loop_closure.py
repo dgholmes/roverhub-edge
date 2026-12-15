@@ -148,6 +148,37 @@ def test_process_with_the_loop_closed_source_uploads_its_map(survey_root, record
     assert json.loads((work / "state.json").read_text())["inputs"]["source"] == sources.LOOPCLOSED
 
 
+def test_a_fresh_process_keeps_the_loop_closed_map(survey_root, recorded, config_for):
+    survey_dir = survey_root / "srv-test"
+    _fake_loopclosed(survey_dir, recorded[1])
+    with FakeBackend() as backend:
+        for _ in range(2):
+            result = run_process(survey_dir, {"survey_id": "srv-test", "name": "Office"},
+                                 config_for(backend.url), fresh=True, source=sources.LOOPCLOSED)
+            assert result.error is None, result.error
+    assert sources.read_loop_record(survey_dir)["used"] == sources.LOOPCLOSED
+
+
+def test_a_keyframe_held_for_minutes_stays_bounded(recorded, monkeypatch):
+    """Standing still adds scans to one keyframe: they are voxelised as they
+    come, and the keyframe ends up the same as if voxelised once."""
+    survey_dir, _ = recorded
+    _, bag_file = sources.find_lidar_bag(survey_dir)
+    sb = load()["sb"]
+    traj = sb.read_trajectory(bag_file)
+    kf = np.array([0, len(traj.stamps) - 1])     # two keyframes: ~60 scans each
+    poses = [loop_closure.pose_matrix(traj.positions[k], traj.quats[k]) for k in kf]
+    once = loop_closure.keyframe_clouds(bag_file, traj, sb, kf, poses, 0.2)
+    monkeypatch.setattr(loop_closure, "KEYFRAME_FLUSH_POINTS", 30_000)
+    bounded = loop_closure.keyframe_clouds(bag_file, traj, sb, kf, poses, 0.2)
+
+    def voxels(cloud):
+        return {tuple(v) for v in np.floor(cloud / 0.2).astype(np.int64)}
+    for a, b in zip(once, bounded, strict=True):
+        assert len(a) > 1000
+        assert len(voxels(a) ^ voxels(b)) < 0.02 * len(a)
+
+
 def test_without_the_libraries_it_says_what_to_install(monkeypatch):
     import builtins
     real_import = builtins.__import__
@@ -292,3 +323,19 @@ def test_the_command_closes_the_loops_or_says_why_not(tmp_path):
     out_dir, _ = make_survey(tmp_path, "srv-cli-out", people=False, rays=6000,
                              path_xy=walk(1.0, 11.0, 1.5, 60))
     assert main(["loop-close", str(out_dir), "--min-gap", "4"]) == 1
+
+
+def test_process_maps_the_redrawn_cloud(tmp_path, config_for):
+    """The redrawn map (one point per 0.1 m) is what the rest of the pipeline
+    gets: floor, moved search, planning grid."""
+    _need_libraries()
+    survey_dir, _ = make_survey(tmp_path, "srv-map", people=True, rays=6000, **DRIFT)
+    assert loop_closure.loop_close(survey_dir, loop_closure.Options(**SMALL))["used"]
+    with FakeBackend() as backend:
+        result = run_process(survey_dir, {"survey_id": "srv-map", "name": "Office"},
+                             config_for(backend.url, survey_root=tmp_path),
+                             source=sources.LOOPCLOSED)
+    assert result.error is None, result.error
+    assert result.details["map_source"]["source"] == sources.LOOPCLOSED
+    assert result.planning is True, result.warnings
+    assert not [w for w in result.warnings if "legs" not in w], result.warnings

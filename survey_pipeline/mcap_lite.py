@@ -317,8 +317,9 @@ def write_messages(path: Path, topic: str, schema_name: str,
                    messages: Iterable[Tuple[int, bytes]]) -> int:
     """An unchunked MCAP of one topic: (log_time ns, CDR bytes) in order, as
     `ros2 bag record -s mcap` would name it (profile ros2, ros2msg schema
-    with no text, cdr). Enough for this reader, the `mcap` package and
-    `ros2 bag play`'s mcap plugin, which reads top-level messages too. Writes
+    with no text, cdr), with no summary section. This reader and the `mcap`
+    package (1.x, checked 2026-12-15) read it; `ros2 bag play` has not been
+    tried on one. Writes
     to a temporary name and renames, so a reader never sees half a file.
     Returns the number of messages."""
     path = Path(path)

@@ -279,7 +279,8 @@ def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
     """The whole post-survey run. Never raises for an expected failure: the
     result's `error` says what went wrong, and the recording is kept.
     `fresh` redoes every step but keeps pipeline/rebuild/ (the rebuild is the
-    bridge's, rebuild.py) and the log; `source="live"` uses the live map and
+    bridge's, rebuild.py), pipeline/loopclosed/ (`loop-close`'s, made
+    elsewhere) and the log; `source="live"` uses the live map and
     path even where a rebuild kept up."""
     progress = Progress(PROCESS_PLAN, report)
     survey_id = params.get("survey_id") or Path(survey_dir).name
@@ -291,7 +292,7 @@ def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
             raise PipelineError("there is no survey recording at {}".format(survey_dir))
         if fresh and work.exists():
             for item in work.iterdir():
-                if item.name in (sources.REBUILD, "pipeline.log"):
+                if item.name in (sources.REBUILD, sources.LOOPCLOSED, "pipeline.log"):
                     continue
                 if item.is_dir():
                     shutil.rmtree(item)
