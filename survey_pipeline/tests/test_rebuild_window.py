@@ -305,4 +305,7 @@ def test_the_original_take_publishes_the_offset_to_the_bag(survey, config_for):
                 stamp = legs_check.header_stamp(message.data[:16])
                 first_pose = stamp if first_pose is None else min(first_pose, stamp)
     lag = sorted(lags[::10])[len(lags[::10]) // 2]
+    # the same bag start the rebuild cuts a window on, so store_s + offset is
+    # the window's own clock
+    assert rebuild.window_scans(bag_file, (5.0, None))[1] == first_log
     assert paths["path_t0_bag_s"] == pytest.approx((first_pose + lag - first_log) / 1e9, abs=2e-3)
