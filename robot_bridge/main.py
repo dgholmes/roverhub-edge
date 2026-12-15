@@ -1766,6 +1766,28 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # copy of THAT floor: the hashes the registration reports.
     sender.floor_hashes = lambda: dict(latest_state.nav_floor_hashes)
 
+    # Adding a survey to a map floor (0.0.57, survey_controller ADDING TO A MAP
+    # FLOOR): the start checks the map and floor this robot runs and that
+    # floor's hash, locates it with the 3-D finder, and turns the finder's
+    # base_link pose into the lidar's with the mount in use. DRIVE is refused
+    # from the locate until the recorder runs.
+    if survey is not None:
+        def survey_nav_map() -> dict:
+            hashes = dict(latest_state.nav_floor_hashes)
+            device, floor = nav_files["device"], sender.nav_floor_index
+            if device is not None and device.hash and floor is not None:
+                hashes[str(floor)] = device.hash   # the active floor's, newest
+            return {"map_id": sender.nav_map_id, "floor_index": floor, "floor_hashes": hashes}
+
+        def survey_lidar_mount():
+            mount = calibration.in_use if calibration is not None else None
+            return None if mount is None else (mount.x_m, mount.y_m, math.radians(mount.yaw_deg))
+
+        survey.nav_link = nav_link
+        survey.nav_map = survey_nav_map
+        survey.lidar_mount = survey_lidar_mount
+        safety.survey_drive_source = lambda: survey.drive_blocked
+
     def on_floor_switched(device, floor_index: int) -> None:
         nav_localised.set(False, f"changed to floor {floor_index}")
         nav_files["device"] = device

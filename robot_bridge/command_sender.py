@@ -399,6 +399,23 @@ MISSION_RETURN_REFUSAL = "REJECTED_NOT_ALLOWED_IN_MISSION"
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
 
+# Adding a survey to a map floor (0.0.57). An older shared/ has no `merge` on
+# StartSurveyParams / ReprocessSurveyParams, and pydantic drops unknown fields:
+# such a bridge would REPLACE the floor the operator asked to add to. So these
+# raw params, sent to a schema without `merge`, are refused.
+MERGE_PARAM_NAMES = ("merge", "map_hash", "merge_id", "window_start_s", "window_end_s", "seed")
+
+
+def _survey_schema():
+    """shared.schemas.survey (present: the controller was built on it)."""
+    from shared.schemas import survey
+    return survey
+
+
+def _merge_asked_of_old_schema(model, params: dict) -> bool:
+    asked = any(params.get(name) not in (None, False) for name in MERGE_PARAM_NAMES)
+    return asked and "merge" not in getattr(model, "model_fields", {})
+
 # The Greet button and Greeter mode (0.0.36, greet.py / greeter.py). getattr
 # and a guarded import: a device whose shared/ is older still starts, and
 # refuses both with what to do about it.
@@ -1791,12 +1808,30 @@ class CommandSender:
             raise SdkExecutionError(
                 "REJECTED_SURVEY_UNAVAILABLE: "
                 + (self._survey_unavailable_reason or "surveys from the console are not available on this bridge"))
-        from shared.schemas import survey as schema  # present: the controller was built on it
+        schema = _survey_schema()
         from survey_controller import SurveyRejected
 
+        model = {"START_SURVEY": getattr(schema, "StartSurveyParams", None),
+                 "REPROCESS_SURVEY": getattr(schema, "ReprocessSurveyParams", None)}.get(kind)
+        if model is not None and isinstance(params, dict) and _merge_asked_of_old_schema(model, params):
+            raise SdkExecutionError(
+                "REJECTED_SURVEY_UNAVAILABLE: this robot's software is older than adding a survey to a map "
+                "(schema 0.0.57) -- update the device's shared/ to 0.0.57 with update_edge.sh")
         try:
             if kind == "START_SURVEY":
                 start = _validated(schema.StartSurveyParams, params, ("floor_index",))
+                if getattr(start, "merge", False):
+                    # The robot is located where it stands, then records from
+                    # there (0.0.57): it must be standing still.
+                    try:
+                        moving = self._safety.moving_source()
+                    except Exception:  # noqa: BLE001 -- fail closed
+                        logger.exception("moving source failed; treating the robot as moving")
+                        moving = "unknown"
+                    if moving:
+                        raise SdkExecutionError(
+                            f"REJECTED_ROBOT_MOVING: the robot is moving ({moving}) -- stop it, so it can "
+                            "be placed on the map, then add the survey")
                 # The survey takes the lidar from the nav stack, so nothing that
                 # walks on the map may be running (safety_manager then refuses
                 # them for as long as the survey has the lidar).

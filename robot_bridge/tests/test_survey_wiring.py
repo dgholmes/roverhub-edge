@@ -488,6 +488,14 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     assert 'pose_memory.invalidate(f"survey {survey_id}")' in src and "nav_localised.set(False" in src
     assert "survey.on_recording = on_survey_recording" in src
     assert src.index("pose_memory = build_pose_memory(") < src.index("survey.on_recording =")
+    # adding a survey to a map floor (0.0.57): the locate, the floor's hash, the
+    # lidar mount and the DRIVE hold, wired after the sender and the calibration
+    for line in ("survey.nav_link = nav_link", "survey.nav_map = survey_nav_map",
+                 "survey.lidar_mount = survey_lidar_mount",
+                 "safety.survey_drive_source = lambda: survey.drive_blocked"):
+        assert line in src, line
+    assert src.index("calibration = build_lidar_calibration(") < src.index("survey.lidar_mount =")
+    assert src.index("sender = CommandSender(") < src.index("survey.nav_map =")
 
 
 def test_build_survey_controller_uses_the_config(make_config, tmp_path):

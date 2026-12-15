@@ -554,6 +554,11 @@ class SafetyManager:
         # Whether a survey has the lidar (survey_controller.lidar_held). main
         # wires it; until then -- and on a bridge without surveys -- False.
         self.survey_source: Callable[[], bool] = lambda: False
+        # Whether a survey being added to a map floor (0.0.57) is locating the
+        # robot or starting its recorder (survey_controller.drive_blocked):
+        # DRIVE is refused then, so the located pose is where the recording
+        # starts. main wires it; until then False.
+        self.survey_drive_source: Callable[[], bool] = lambda: False
         # Why the robot is moving now (a drive in progress, measured motion),
         # or None. main wires it (make_robot_moving); until then None.
         self.moving_source: Callable[[], Optional[str]] = lambda: None
@@ -573,6 +578,13 @@ class SafetyManager:
             return bool(self.survey_source())
         except Exception:  # noqa: BLE001 -- fail closed: a survey may hold the lidar
             logger.exception("survey source failed; treating a survey as active")
+            return True
+
+    def _survey_drive_blocked(self) -> bool:
+        try:
+            return bool(self.survey_drive_source())
+        except Exception:  # noqa: BLE001 -- fail closed: the robot may be being located
+            logger.exception("survey drive source failed; treating DRIVE as blocked")
             return True
 
     def _mount_change_blocked(self) -> Optional[str]:
@@ -868,6 +880,12 @@ class SafetyManager:
 
         # See SURVEY_LOCKED_COMMAND_TYPES.
         if command_type in SURVEY_LOCKED_COMMAND_TYPES and self._survey_active():
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_SURVEY_ACTIVE")
+        # A merge start (0.0.57) locates the robot, then starts recording from
+        # there: a drive in between would move the start away from the located
+        # pose. Refused until the recorder runs (seconds); letting go of a key
+        # (a zero DRIVE) never is. E-Stop was approved above.
+        if (command_type == "DRIVE" and not drive_is_stop(params) and self._survey_drive_blocked()):
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_SURVEY_ACTIVE")
 
         # See SETTING_COMMAND_TYPES.

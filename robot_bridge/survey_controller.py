@@ -81,11 +81,47 @@ WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a survey id already used on this device (REJECTED_SURVEY_EXISTS), or one
     that is not a plain name (REJECTED_INVALID_PARAMS: letters, digits, _ . -,
     starting with a letter or digit -- it names a folder);
-  * a disk with less than SURVEY_MIN_FREE_GB free (REJECTED_DISK_FULL).
+  * a disk with less than SURVEY_MIN_FREE_GB free (REJECTED_DISK_FULL);
+  * adding to a map floor (0.0.57, below): a robot that does not run that
+    floor of that map at the console's version (REJECTED_MERGE_MAP_MISMATCH),
+    or cannot locate itself on it (REJECTED_MERGE_NOT_PLACED); a REPROCESS
+    window the pipeline cannot rebuild, or one without a merge
+    (REJECTED_MERGE_WINDOW, the pipeline's PipelineRefused, handed on as
+    the command's refusal). command_sender refuses merge params on a
+    shared/ older than 0.0.57 (REJECTED_SURVEY_UNAVAILABLE: it would drop
+    them and replace the floor) and a merge start while the robot moves
+    (REJECTED_ROBOT_MOVING).
 While the lidar is the survey's (`lidar_held`: starting, recording, saving),
 safety_manager refuses NAV_GOTO, START_MISSION, RESET_POSITION and RESUME
 with REJECTED_SURVEY_ACTIVE. DRIVE and the manual controls work as always.
 E-Stop does not touch the survey: the operator decides to save or discard.
+
+ADDING TO A MAP FLOOR (0.0.57; the root repo's docs/superpowers/specs/
+2026-12-15-add-survey-to-map-design.md sections 1, 2, 9). START_SURVEY with
+`merge` (and map_id, floor_index, map_hash):
+  * at once, refused REJECTED_MERGE_MAP_MISMATCH unless the robot runs map_id,
+    on floor_index (a robot on another floor of it changes floor first), and
+    that floor's content hash -- not the bundle's -- equals map_hash; a floor
+    with no hash on the robot is refused too. Refused REJECTED_MERGE_NOT_PLACED
+    with no nav link or no known lidar mount;
+  * then, in `starting` ("Placing the robot on the map"), BEFORE the pause file:
+    NavLink.find(hint = AMCL's last pose or None, whole_map=True,
+    floor=floor_index). Only "placed" with the whole map not disagreeing
+    stands; anything else (no answer, refused, dropped, unavailable -- the
+    cloud localiser answers that -- a link error) ends the start `failed`,
+    "REJECTED_MERGE_NOT_PLACED: <the spec's sentence>", with nothing paused
+    or started. The finder's pose is base_link's; the seed is the LIDAR's
+    (lidar_mount.scan_from_base with the mount in use), MergeSeed source
+    "located", z None, kept in survey.json as `seed` with `merge` and
+    `map_hash` (survey_pipeline.pipeline._given_seed reads it for a rescan);
+  * DRIVE (not a zero DRIVE) is refused REJECTED_SURVEY_ACTIVE from the start
+    until the recorder runs (`drive_blocked`, safety_manager). The find moves
+    nothing, so E-Stop has nothing of it to cancel and is never gated;
+    STOP_SURVEY cancels the locate.
+REPROCESS_SURVEY with `merge` hands the pipeline a dict: the run's params plus
+merge, merge_id, window_start_s, window_end_s and seed (a pin -- base_link's
+pose as the operator placed it -- converted to the lidar's like the located
+seed). `rebuild` False reuses a finished window's rebuild.
 
 AI DETECTION IS OFF FOR THE WHOLE SURVEY (2026-11-25). Perception holds about
 2.6 GB, a third of an Orin Nano's memory, and FAST-LIO2 is what it competes
@@ -132,6 +168,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import logging
 import os
 import re
@@ -192,6 +229,18 @@ REBUILD_LAG_ALLOWANCE_S = 5.0
 REBUILD_JUDGE_AFTER_S = 120.0
 REBUILD_STATS_STALE_S = 10.0
 REBUILD_RMW = "rmw_cyclonedds_cpp"
+# Adding a survey to a map floor (0.0.57): the refusal codes and the sentence
+# the spec gives a start that could not locate the robot (section 2).
+MERGE_MAP_MISMATCH = "REJECTED_MERGE_MAP_MISMATCH"
+MERGE_NOT_PLACED = "REJECTED_MERGE_NOT_PLACED"
+MERGE_NOT_PLACED_SENTENCE = ("the robot could not place itself on this map; move to ground the map has, "
+                             "or set its position (LiveOps › Set position) and start again")
+MERGE_LOCATE_STAGE = "Placing the robot on the map"
+# The REPROCESS_SURVEY params a merge passes to the pipeline as they came
+# (survey_pipeline.runner.process_survey / pipeline.run_process read them).
+MERGE_REPROCESS_KEYS = ("merge", "merge_id", "window_start_s", "window_end_s")
+# A refusal the pipeline's child reports as its result's error.
+REFUSAL_RE = re.compile(r"^(REJECTED_[A-Z_]+): (.+)$", re.S)
 
 
 class SurveyRejected(Exception):
@@ -879,6 +928,9 @@ class SurveyController:
         detection_pause: Optional[NavPause] = None,
         recording_fetcher=None,
         rebuild_map_spawner: Optional[Callable[[int], Callable[[], Awaitable[Any]]]] = None,
+        nav_link=None,
+        nav_map: Optional[Callable[[], Optional[dict]]] = None,
+        lidar_mount: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._schema = schema
         self.robot_id = robot_id
@@ -922,6 +974,18 @@ class SurveyController:
         # about to be driven with nothing localising it, so main clears the
         # saved position (pose_memory.invalidate). Never allowed to fail it.
         self.on_recording: Optional[Callable[[str], None]] = None
+        # Adding a survey to a map floor (0.0.57, ADDING TO A MAP FLOOR in the
+        # module doc). main sets these once the nav link, the sender and the
+        # lidar calibration exist: `nav_link` locates the robot (NavLink.find),
+        # `nav_map()` says what it runs -- {"map_id", "floor_index",
+        # "floor_hashes": {str(floor): content hash}} -- and `lidar_mount()` is
+        # the lidar's (x m, y m, yaw rad) in base_link, or None.
+        self.nav_link = nav_link
+        self.nav_map = nav_map
+        self.lidar_mount = lidar_mount
+        self._seed: Optional[dict] = None          # the located seed, for survey.json
+        self._merge_starting = False               # from the locate until the recorder runs
+        self._refusal: Optional[tuple] = None       # a pipeline refusal of this run: (code, sentence)
         self._lock = asyncio.Lock()
         # The post-survey processing running now (Skip for now applies to it),
         # and where its search is: "before", "searching" or "finished".
@@ -950,6 +1014,13 @@ class SurveyController:
     @property
     def busy(self) -> bool:
         return self._status.state in BUSY_STATES
+
+    @property
+    def drive_blocked(self) -> bool:
+        """A merge start is locating the robot or starting the recorder: DRIVE
+        is refused (safety_manager.survey_drive_source) until the recorder
+        runs, so the located pose is where the recording starts."""
+        return self._merge_starting
 
     @property
     def survey_root(self) -> Path:
@@ -1108,6 +1179,11 @@ class SurveyController:
                 raise SurveyRejected("REJECTED_DISK_FULL",
                                      f"only {free:.1f} GB free on the robot's computer; a survey needs "
                                      f"{self._min_free_gb:g} GB")
+            merge = bool(getattr(params, "merge", False))
+            if merge:
+                self._check_merge_start(params)
+            self._merge_starting = merge
+            self._seed = None
             self._params = params
             self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
             self._stop_requested = None
@@ -1117,16 +1193,116 @@ class SurveyController:
             self._status = self._schema.SurveyStatus(
                 robot_id=self.robot_id, site_id=self.site_id, state="starting",
                 survey_id=params.survey_id, name=params.name, cameras=params.cameras,
-                stage="Taking the lidar from navigation", updated_at=utc_now().isoformat())
+                stage=MERGE_LOCATE_STAGE if merge else "Taking the lidar from navigation",
+                updated_at=utc_now().isoformat())
             self._remember()
             self._publish()
             logger.info("survey %s (%s) starting for %s, cameras %s", params.survey_id, params.name,
                         by or "unknown", params.cameras)
             self._task = asyncio.ensure_future(self._start_flow())
 
+    def _check_merge_start(self, params) -> None:
+        """A merge start's refusals before anything starts (spec section 2): the
+        robot must run this floor of this map, at the console's version of it
+        (REJECTED_MERGE_MAP_MISMATCH), and must be able to locate itself and
+        say where its lidar is (REJECTED_MERGE_NOT_PLACED). A hash missing on
+        the robot's side refuses too: the seed is only meaningful on the very
+        floor the console fits against."""
+        try:
+            facts = self.nav_map() if self.nav_map is not None else None
+        except Exception:  # noqa: BLE001 -- unknown is not a match
+            logger.exception("survey: reading the map this robot runs failed")
+            facts = None
+        facts = facts or {}
+        have, floor = facts.get("map_id"), facts.get("floor_index")
+        if have != params.map_id:
+            raise SurveyRejected(MERGE_MAP_MISMATCH,
+                                 (f"this robot runs map {have!r}, not {params.map_id!r}" if have
+                                  else f"this robot runs no map, not {params.map_id!r}")
+                                 + " -- use \"Use this map\" first, then add the survey")
+        if floor is not None and floor != params.floor_index:
+            raise SurveyRejected(MERGE_MAP_MISMATCH,
+                                 f"the robot is on floor {floor} of map {params.map_id!r}, not floor "
+                                 f"{params.floor_index} -- change floor first")
+        held = (facts.get("floor_hashes") or {}).get(str(params.floor_index))
+        if not held:
+            raise SurveyRejected(MERGE_MAP_MISMATCH,
+                                 f"the robot's copy of floor {params.floor_index} of map {params.map_id!r} "
+                                 "could not be checked (it has no map hash) -- send the map to the robot again")
+        if held != params.map_hash:
+            raise SurveyRejected(MERGE_MAP_MISMATCH,
+                                 f"the robot has version {held[:8]} of floor {params.floor_index} of map "
+                                 f"{params.map_id!r}, the console version {params.map_hash[:8]} -- send the "
+                                 "map to the robot again, or reload the map in the console")
+        if self.nav_link is None:
+            raise SurveyRejected(MERGE_NOT_PLACED, "this robot has no nav stack to place itself with, so "
+                                                   "the survey cannot be added to a map")
+        if self._mount() is None:
+            raise SurveyRejected(MERGE_NOT_PLACED, "where the lidar sits on the robot is not known, so "
+                                                   "where the survey starts on the map cannot be worked out")
+
+    def _mount(self):
+        """The lidar's (x, y, yaw rad) in base_link, or None."""
+        from lidar_mount import mount_or_none
+
+        try:
+            return mount_or_none(self.lidar_mount()) if self.lidar_mount is not None else None
+        except Exception:  # noqa: BLE001
+            logger.exception("survey: reading the lidar mount failed")
+            return None
+
+    def _lidar_pose(self, base, mount) -> tuple:
+        from lidar_mount import scan_from_base
+
+        return scan_from_base(base, mount)
+
+    async def _locate(self, params) -> dict:
+        """Locate the robot on the whole map with the 3-D finder (spec section
+        2) and return the located seed: the LIDAR's pose (the new FAST-LIO2
+        frame's origin), from the finder's base_link pose. SurveyFailed
+        ("REJECTED_MERGE_NOT_PLACED: ...") when it is not placed. The finder
+        moves nothing, so there is nothing for an E-Stop to cancel; a
+        STOP_SURVEY cancels this task."""
+        link = self.nav_link
+        last = getattr(link, "last_pose", None)
+        hint = (last.x_m, last.y_m, last.yaw_rad) if last is not None else None
+        try:
+            result = await link.find(hint, whole_map=True, floor=params.floor_index)
+        except Exception as exc:  # noqa: BLE001 -- NavLinkError, or anything: not placed
+            logger.warning("survey %s: the locate could not be sent: %s", params.survey_id, exc)
+            result = None
+        placed = (result is not None and getattr(result, "outcome", None) == "placed"
+                  and getattr(result, "whole_map", None) != "disagrees" and result.pose is not None)
+        mount = self._mount()
+        if not placed or mount is None:
+            logger.warning("survey %s: not placed on map %s floor %d (%s)", params.survey_id, params.map_id,
+                           params.floor_index,
+                           "no answer" if result is None else
+                           f"{result.outcome} {result.reason or ''} whole map {result.whole_map}".strip())
+            raise SurveyFailed(f"{MERGE_NOT_PLACED}: {MERGE_NOT_PLACED_SENTENCE}")
+        x, y, yaw = self._lidar_pose(tuple(result.pose), mount)
+        seed = self._schema.MergeSeed(
+            source="located", x_m=x, y_m=y, z_m=None, yaw_deg=math.degrees(yaw), map_id=params.map_id,
+            floor_index=params.floor_index, map_hash=params.map_hash, stamp=utc_now().isoformat())
+        logger.info("survey %s: placed on map %s floor %d, base_link (%.2f, %.2f, %.0f deg), lidar (%.2f, "
+                    "%.2f, %.0f deg), fit %s", params.survey_id, params.map_id, params.floor_index,
+                    result.pose[0], result.pose[1], math.degrees(result.pose[2]), x, y, math.degrees(yaw),
+                    result.fit)
+        return seed.model_dump(mode="json")
+
     async def _start_flow(self) -> None:
         params, stamp = self._params, self._stamp
         try:
+            if self._merge_starting:
+                try:
+                    self._seed = await self._locate(params)
+                except SurveyFailed as exc:
+                    await self._end_start(str(exc), failed=True, started=False)
+                    return
+                if self._stop_requested is not None:
+                    await self._end_start("stopped before recording began", started=False)
+                    return
+                self._set(stage="Taking the lidar from navigation")
             self._pause.engage(params.survey_id)
             await self._wait_for_lidar()
             if self._stop_requested is not None:
@@ -1135,6 +1311,7 @@ class SurveyController:
             sdir = self.survey_dir(params.survey_id)
             sdir.mkdir(parents=True, exist_ok=True)
             await self._runner.start(stamp, params.cameras, sdir)
+            self._merge_starting = False
             self._started_mono = self._clock()
             self._set(state="recording", started_at=utc_now().isoformat(), stage=None, elapsed_s=0.0)
             self._remember()
@@ -1149,7 +1326,8 @@ class SurveyController:
                 await self._map_child.start()
             logger.info("survey %s recording (%s)", params.survey_id, stamp)
         except asyncio.CancelledError:
-            await self._end_start("stopped before recording began")
+            await self._end_start("stopped before recording began",
+                                  started=not self._merge_starting or self._pause.engaged)
             return
         except SurveyFailed as exc:
             await self._end_start(str(exc), failed=True)
@@ -1176,17 +1354,20 @@ class SurveyController:
                     "with scripts/nav_down.sh; if a survey was started over SSH, stop it with its stop.sh")
             await asyncio.sleep(self._poll_s)
 
-    async def _end_start(self, reason: str, failed: bool = False) -> None:
+    async def _end_start(self, reason: str, failed: bool = False, started: bool = True) -> None:
         """A start that did not reach recording: stop what it started, give
-        the lidar back, and say why."""
+        the lidar back, and say why. `started` False: nothing was (a merge
+        start's locate failed or was stopped), so no recorder is stopped."""
         stamp = self._stamp
+        self._merge_starting = False
         child, self._map_child = self._map_child, None
         if child is not None:
             await child.close()
-        try:
-            await self._runner.stop(stamp, save=False)
-        except Exception:  # noqa: BLE001
-            logger.exception("survey: cleaning up after the start failed")
+        if started:
+            try:
+                await self._runner.stop(stamp, save=False)
+            except Exception:  # noqa: BLE001
+                logger.exception("survey: cleaning up after the start failed")
         self._pause.release()
         self._delete_survey()
         self._forget()
@@ -1256,9 +1437,15 @@ class SurveyController:
             return
         await self._process(sdir, params)
 
-    async def _process(self, sdir: Path, params, rebuild: bool = False, reprocess: bool = False) -> None:
+    async def _process(self, sdir: Path, params, rebuild: bool = False, reprocess: bool = False,
+                       given: Optional[dict] = None) -> None:
         """The post-survey pipeline on `sdir`, after Stop & save -- or again
-        (REPROCESS_SURVEY: `reprocess`, and `rebuild` for a fresh rebuild)."""
+        (REPROCESS_SURVEY: `reprocess`, and `rebuild` for a fresh rebuild).
+        `given`: what the pipeline is handed instead of `params` (a merge's
+        window, seed and merge id, which StartSurveyParams has no room for).
+        A refusal from the pipeline (survey_pipeline.common.PipelineRefused,
+        raised or as its child's error) ends the run `failed` and is kept in
+        `_refusal`, so REPROCESS_SURVEY refuses with it."""
         pipeline = self._pipeline
         if pipeline is None:
             self._forget()
@@ -1280,18 +1467,28 @@ class SurveyController:
             preview = RebuildPreview(self, self._rebuild_map_spawner,
                                      getattr(pipeline, "rebuild_domain_id", None))
             watch = {"rebuild_watch": preview}
+        handed = given if given is not None else params
         try:
             if reprocess:
-                result = await pipeline.process_survey(sdir, params, self._reporter(),
+                result = await pipeline.process_survey(sdir, handed, self._reporter(),
                                                        rebuild=rebuild, reprocess=True, **watch)
             else:
-                result = await pipeline.process_survey(sdir, params, self._reporter(), **watch)
+                result = await pipeline.process_survey(sdir, handed, self._reporter(), **watch)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("survey: the post-survey pipeline failed")
+            code, sentence = getattr(exc, "code", None), getattr(exc, "sentence", None)
+            if isinstance(code, str) and code.startswith("REJECTED_") and isinstance(sentence, str):
+                logger.warning("survey %s: the pipeline refused: %s", params.survey_id, exc)
+                self._refusal = (code, sentence)
+                error = f"{code}: {sentence}"
+            else:
+                logger.exception("survey: the post-survey pipeline failed")
+                error = f"the post-survey pipeline failed: {exc}"
             result = None
-            error = f"the post-survey pipeline failed: {exc}"
         else:
             error = getattr(result, "error", None)
+            refused = REFUSAL_RE.match(error) if isinstance(error, str) else None
+            if refused:
+                self._refusal = (refused.group(1), refused.group(2))
         finally:
             self._processing_dir = None
             _remove_skip_flag(sdir)
@@ -1476,6 +1673,9 @@ class SurveyController:
             if task.cancelled():
                 return {"survey_id": params.survey_id, "error": "the processing was stopped"}
             raise
+        if self._refusal is not None:
+            code, sentence = self._refusal
+            raise SurveyRejected(code, sentence)
         status = self._status
         if status.state == "done":
             answer = {"survey_id": params.survey_id, "map_id": status.map_id,
@@ -1496,6 +1696,9 @@ class SurveyController:
                 raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
                                      "the post-survey pipeline is not installed on this robot")
             sdir = self.survey_dir(params.survey_id)
+            self._refusal = None
+            self._seed = None
+            given = self._merge_pipeline_params(params)
             # A recording that is no longer here may be on the server
             # (recording_upload.py): fetched back first, as part of this run.
             present = await asyncio.to_thread(self._recording_here, params, sdir)
@@ -1503,8 +1706,8 @@ class SurveyController:
             # The disk work -- the recording's rglob, survey.json, the
             # params.json write -- in one worker thread, off the loop (final
             # review M5). Under the lock, so nothing starts meanwhile.
-            doc, run = await asyncio.to_thread(self._prepare_reprocess, params, sdir, by,
-                                               server_copy is None)
+            doc, run, given = await asyncio.to_thread(self._prepare_reprocess, params, sdir, by,
+                                                      server_copy is None, given)
             self._params = run
             self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
             self._stop_requested = None
@@ -1521,12 +1724,43 @@ class SurveyController:
                         f" {run.floor_label!r}" if run.floor_label else "",
                         f"map {run.map_id}" if run.map_id else "a new map",
                         ", rebuilt from the recording first" if params.rebuild else "")
+            if given is not None:
+                logger.info("survey %s: added to map %s floor %d%s%s%s", run.survey_id, run.map_id,
+                            run.floor_index,
+                            f", window {given['window_start_s']}-{given['window_end_s']} s"
+                            if given.get("window_start_s") is not None or given.get("window_end_s") is not None
+                            else "",
+                            f", merge {given['merge_id']}" if given.get("merge_id") else "",
+                            f", seed from {given['seed']['source']}" if given.get("seed") else "")
             if server_copy is not None:
                 self._task = asyncio.ensure_future(
-                    self._fetch_then_process(sdir, run, server_copy, rebuild=bool(params.rebuild)))
+                    self._fetch_then_process(sdir, run, server_copy, rebuild=bool(params.rebuild),
+                                             given=given))
             else:
                 self._task = asyncio.ensure_future(
-                    self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True))
+                    self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True, given=given))
+
+    def _merge_pipeline_params(self, params) -> Optional[dict]:
+        """REPROCESS_SURVEY's merge fields (0.0.57) for the pipeline, or None for
+        an ordinary Process again. A pin is base_link's pose as the operator
+        placed the robot's marker; it is converted to the lidar's like the
+        located seed. With no known mount it is passed as it came (logged):
+        the fit searches a metre round it, and refusing would leave no way
+        to place the survey at all. Any other seed is passed as it came."""
+        if not getattr(params, "merge", False):
+            return None
+        given = {key: getattr(params, key, None) for key in MERGE_REPROCESS_KEYS}
+        seed = params.seed.model_dump(mode="json") if getattr(params, "seed", None) is not None else None
+        if seed is not None and seed.get("source") == "pin":
+            mount = self._mount()
+            if mount is None:
+                logger.warning("survey %s: the lidar mount is not known; the pin is used as base_link's pose",
+                               params.survey_id)
+            else:
+                x, y, yaw = self._lidar_pose((seed["x_m"], seed["y_m"], math.radians(seed["yaw_deg"])), mount)
+                seed.update(x_m=x, y_m=y, yaw_deg=math.degrees(yaw))
+        given["seed"] = seed
+        return given
 
     def _recording_here(self, params, sdir: Path) -> bool:
         """In a worker thread: the survey exists (else REJECTED_SURVEY_UNKNOWN)
@@ -1569,7 +1803,8 @@ class SurveyController:
                                  f"back from the server needs {need / 1e9:.1f} GB plus {self._min_free_gb:g} GB")
         return status
 
-    async def _fetch_then_process(self, sdir: Path, params, server_copy: dict, rebuild: bool) -> None:
+    async def _fetch_then_process(self, sdir: Path, params, server_copy: dict, rebuild: bool,
+                                  given: Optional[dict] = None) -> None:
         """REPROCESS_SURVEY on a recording fetched back from the server: the
         fetch, reported as this run's first stage, then the processing."""
         fetcher = self._recording_fetcher
@@ -1605,11 +1840,14 @@ class SurveyController:
             self._set(state="failed", stage=None, progress=None,
                       error="the server's copy of the recording has no lidar bag (bag/*.mcap)")
             return
-        await self._process(sdir, params, rebuild=rebuild, reprocess=True)
+        await self._process(sdir, params, rebuild=rebuild, reprocess=True, given=given)
 
-    def _prepare_reprocess(self, params, sdir: Path, by: Optional[str], check_recording: bool = True):
+    def _prepare_reprocess(self, params, sdir: Path, by: Optional[str], check_recording: bool = True,
+                           merge: Optional[dict] = None):
         """REPROCESS_SURVEY's checks and its params.json, in a worker thread:
-        (survey.json's doc, the run's StartSurveyParams). Raises
+        (survey.json's doc, the run's StartSurveyParams, and with `merge` --
+        _merge_pipeline_params' fields -- the dict the pipeline is given:
+        the run's params plus those; else None). Raises
         SurveyRejected for a survey that is not there or (`check_recording`)
         has no recording."""
         if not sdir.is_dir():
@@ -1622,13 +1860,14 @@ class SurveyController:
                                  "be processed again")
         doc = _read_survey_json(sdir)
         run = self._reprocess_params(params, doc, sdir)
+        given = {**run.model_dump(mode="json"), **merge} if merge is not None else None
         try:
             _atomic_write(sdir / "pipeline" / "params.json", json.dumps({
-                **run.model_dump(mode="json"), "rebuild": bool(params.rebuild),
+                **(given if given is not None else run.model_dump(mode="json")), "rebuild": bool(params.rebuild),
                 "requested_by": by, "requested_at": utc_now().isoformat()}, indent=2))
         except OSError:
             logger.exception("survey: could not write %s", sdir / "pipeline" / "params.json")
-        return doc, run
+        return doc, run, given
 
     def _reprocess_params(self, params, doc: dict, sdir: Path):
         """The StartSurveyParams this run hands the pipeline: the survey's own
@@ -1873,6 +2112,14 @@ class SurveyController:
             "robot_id": self.robot_id, "site_id": self.site_id,
             "stamp": self._stamp, "started_at": self._status.started_at,
         }
+        if getattr(params, "merge", False):
+            # 0.0.57: added to map_id's floor, at the version the console saw;
+            # `seed` is where the robot was located when it began, read by
+            # survey_pipeline.pipeline._given_seed for the merge's fit.
+            record["merge"] = True
+            record["map_hash"] = getattr(params, "map_hash", None)
+        if self._seed is not None:
+            record["seed"] = self._seed
         if stopped:
             record["stopped_at"] = utc_now().isoformat()
             record["elapsed_s"] = round(self._status.elapsed_s, 1)
