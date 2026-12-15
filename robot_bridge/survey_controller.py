@@ -29,7 +29,7 @@ STOP_SURVEY save (ack once the stop is under way):
              before, and the later stages say "(with the live map: ...)"
              and the result carries the warning. SURVEY_REBUILD=0 skips it.
              While the rebuild runs, its map is shown as it is remade
-             (0.0.50, RebuildPreview below): survey_map.py --rebuild watches
+             (0.0.53, RebuildPreview below): survey_map.py --rebuild watches
              the replay in the rebuild's domain, niced, and its frames go out
              on survey/map as source "rebuild" about every 10 s; its pose
              count against the scans played goes into SurveyStatus.rebuild,
@@ -177,7 +177,7 @@ MOVING_STAGE = "finding things that moved"
 # (recording_upload.py): the run's first stage, "(n of m GB)" after it.
 FETCH_STAGE = "fetching the recording from the server"
 SKIP_MOVING_FILE = "skip_moving"
-# The rebuild's preview map (0.0.50; RebuildPreview). Its child runs niced:
+# The rebuild's preview map (0.0.53; RebuildPreview). Its child runs niced:
 # the preview must never be why a rebuild falls behind.
 REBUILD_PREVIEW_NICE = 10
 # Before a live pose count is compared with the scans played: FAST-LIO2's own
@@ -893,7 +893,7 @@ class SurveyController:
         self._publish_status = publish_status
         self._publish_map = publish_map
         self._map_spawner = map_spawner
-        # The rebuild's preview child, per ROS domain (0.0.50; RebuildPreview).
+        # The rebuild's preview child, per ROS domain (0.0.53; RebuildPreview).
         self._rebuild_map_spawner = rebuild_map_spawner
         self._pipeline = pipeline
         self._lidar_processes = lidar_processes
@@ -921,7 +921,7 @@ class SurveyController:
         # and where its search is: "before", "searching" or "finished".
         self._processing_dir: Optional[Path] = None
         self._moving_phase = "before"
-        # 0.0.50: does this device's shared/ know the rebuild's fields?
+        # 0.0.53: does this device's shared/ know the rebuild's fields?
         fields = getattr(schema.SurveyStatus, "model_fields", {})
         self._rebuild_fields = "rebuild" in fields and hasattr(schema, "SurveyRebuild")
         self._side_field = "stage_side" in fields
@@ -1645,7 +1645,7 @@ class SurveyController:
                     freed / 1e6)
         return {"survey_id": params.survey_id, "bytes_freed": freed}
 
-    # -- the rebuild's preview (0.0.50) --
+    # -- the rebuild's preview (0.0.53) --
     def _side(self, side: Optional[str]) -> dict:
         return {"stage_side": side} if self._side_field else {}
 

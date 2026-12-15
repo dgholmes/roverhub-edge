@@ -118,7 +118,7 @@ class RebuildOptions:
     timeout_margin_s: float = 180.0
     params_file: str = FASTLIO_PARAMS_FILE
     legs_check: bool = True
-    # The rebuild's preview map (0.0.50): the bridge watches the replay with
+    # The rebuild's preview map (0.0.53): the bridge watches the replay with
     # survey_map.py and shows the map being remade. SURVEY_REBUILD_PREVIEW=0
     # turns it off -- e.g. to compare kept-up ratios with and without it.
     preview: bool = True

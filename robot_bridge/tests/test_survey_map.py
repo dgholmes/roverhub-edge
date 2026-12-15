@@ -342,7 +342,7 @@ def test_cost_of_one_scan(capsys):
     assert per_scan < 1.0
 
 
-# ---- the rebuild's preview (0.0.50) ------------------------------------------------
+# ---- the rebuild's preview (0.0.53) ------------------------------------------------
 
 def test_the_live_survey_keeps_its_rates_and_the_rebuild_runs_cheaper():
     live = sm.child_settings([])

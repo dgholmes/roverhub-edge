@@ -33,7 +33,7 @@ class RecordingPipeline(FakePipeline):
         self.kwargs = []
 
     async def process_survey(self, survey_dir, params, report, **kwargs):
-        # The rebuild's watch (0.0.50) is checked in test_survey_rebuild_preview.py.
+        # The rebuild's watch (0.0.53) is checked in test_survey_rebuild_preview.py.
         self.watches = getattr(self, "watches", []) + [kwargs.pop("rebuild_watch", None)]
         self.kwargs.append(kwargs)
         return await super().process_survey(survey_dir, params, report)

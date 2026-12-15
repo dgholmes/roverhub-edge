@@ -61,7 +61,7 @@ _STATES: Dict[str, str] = {
 }
 
 
-# Where a stage runs (0.0.50, SurveyStatus.stage_side): everything on the
+# Where a stage runs (0.0.53, SurveyStatus.stage_side): everything on the
 # robot, but the backend levelling and checking the uploaded map. An upload is
 # the robot sending, so it counts as the robot's.
 SERVER_STAGES = (STAGE_SERVER,)

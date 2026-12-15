@@ -255,7 +255,7 @@ Measured on rover-jetson 2026-11-19: 13,549 poses for 13,554 scans at rate
 The live `map.pcd` is never changed: it stays as the fallback and the
 reference.
 
-**Watching the rebuild (schema 0.0.50).** After a 60-min survey on
+**Watching the rebuild (schema 0.0.53).** After a 60-min survey on
 2026-12-15 the operator waited two hours (the first pass fell behind at
 97.2 %, the half-speed retry ran) with only the minutes to look at. Now the
 Survey page shows, while the rebuild runs:

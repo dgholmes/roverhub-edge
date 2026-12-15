@@ -69,7 +69,7 @@ counted for the rate, and only the newest is deserialised when the worker is
 ready for it. Measured cost per processed scan: tests/test_survey_map.py
 test_cost_of_one_scan prints it.
 
-THE REBUILD'S PREVIEW (0.0.50)
+THE REBUILD'S PREVIEW (0.0.53)
 ------------------------------
 After Stop & save the map is rebuilt by FAST-LIO2 replaying the recording
 (survey_pipeline/rebuild.py), in its own ROS domain on this host only. With

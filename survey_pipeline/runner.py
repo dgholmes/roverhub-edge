@@ -173,7 +173,7 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     recording") runs the rebuild fresh first, even on a device with
     SURVEY_REBUILD=0: someone asked for it. `rebuild` False or None is the
     rebuild as after Stop & save (a finished one is reused). `rebuild_watch`
-    (a rebuild.RebuildWatch, 0.0.50) hears the rebuild's attempts as they go:
+    (a rebuild.RebuildWatch, 0.0.53) hears the rebuild's attempts as they go:
     the bridge's preview map and numbers."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)

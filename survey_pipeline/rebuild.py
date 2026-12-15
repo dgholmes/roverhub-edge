@@ -78,7 +78,7 @@ them down already; a bridge run by hand did not).
 HOW LONG. About the survey's length at rate 1.0 (twice that more if it has to
 retry), before the steps guide 17 times.
 
-WATCHING IT (0.0.50). An hour or two with only "(32 of 60 min)" to look at
+WATCHING IT (0.0.53). An hour or two with only "(32 of 60 min)" to look at
 is how a bad survey went unnoticed on 2026-12-15. `rebuild_survey(watch=...)`
 takes a RebuildWatch (the bridge's: survey_controller.RebuildPreview) and
 tells it each attempt's start, its play position every poll, its record when
