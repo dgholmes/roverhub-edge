@@ -510,3 +510,10 @@ def test_scan_of_a_survey_json_that_is_not_an_object(tmp_path):
     (sdir / "survey.json").write_text("[1, 2]")
     found = recordings.scan(tmp_path)[0]
     assert found["name"] is None and found["duration_s"] is None
+
+
+def test_scan_survives_a_queue_file_missing_a_field(tmp_path):
+    sdir = survey(tmp_path, "sv-1")
+    (sdir / "pipeline" / "queue.json").write_text(json.dumps({"state": "queued"}))
+    found = recordings.scan(tmp_path)[0]
+    assert found["queue_state"] == "none" and found["queue_position"] is None

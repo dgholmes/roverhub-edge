@@ -679,3 +679,25 @@ def test_main_hands_the_sender_the_queue_late_and_publishes_its_blocked_reason()
     assert "survey_queue=lambda: survey_queue[0]," in src
     # Through survey_queue_block_word: "restarted" reads "paused" on an older shared/.
     assert "connection.survey_queue_blocked = survey_queue_block_word(survey_queue[0].blocked_reason)" in src
+
+
+async def test_stop_survey_processing_now_reason_is_in_the_ack(make_config):
+    """A save with process "later" the bridge processes now anyway: the
+    controller's {processing: now, why} is the ack's result."""
+    survey = FakeSurvey(held=True)
+    why = {"processing": "now", "why": "this survey is added to a map, so it is processed now"}
+
+    async def stop(params, by=None):
+        return why
+    survey.stop = stop
+    sender, _, _ = _sender(make_config, survey=survey)
+    command = await sender.handle_command(_cmd("STOP_SURVEY", {"survey_id": "sv-1", "save": True, "process": "later"}))
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result == why
+
+
+async def test_stop_survey_without_a_downgrade_has_no_result(make_config):
+    sender, _, _ = _sender(make_config, survey=FakeSurvey(held=True))
+    command = await sender.handle_command(_cmd("STOP_SURVEY", {"survey_id": "sv-1", "save": True}))
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert command.result is None

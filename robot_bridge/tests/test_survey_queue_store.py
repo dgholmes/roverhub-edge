@@ -131,3 +131,16 @@ def test_a_queue_file_that_is_not_an_object_reads_as_corrupt(tmp_path):
     (tmp_path / "a" / "pipeline").mkdir(parents=True)
     (tmp_path / "a" / "pipeline" / "queue.json").write_text("[1, 2]")
     assert store.read("a") is None
+
+
+def test_a_queue_file_missing_a_required_field_reads_as_corrupt_and_heals(tmp_path):
+    """{"state": "queued"} with no queued_at: read() is None (never raises),
+    waiting() skips it, and enqueue writes a whole entry over it."""
+    store = QueueStore(tmp_path)
+    (tmp_path / "a" / "pipeline").mkdir(parents=True)
+    (tmp_path / "a" / "pipeline" / "queue.json").write_text(json.dumps({"state": "queued"}))
+    assert store.read("a") is None
+    assert store.waiting() == []
+    store.enqueue("a", {})
+    entry = store.read("a")
+    assert entry is not None and entry.state == "queued" and entry.queued_at

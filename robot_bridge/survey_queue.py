@@ -150,7 +150,13 @@ class QueueStore:
         if not _entry_types_ok(known):
             logger.warning("survey queue: %s's queue file has a wrong-typed field; ignoring it", survey_id)
             return None
-        return QueueEntry(**known)
+        try:
+            return QueueEntry(**known)
+        except TypeError:
+            # A required field missing ({"state": "queued"} with no queued_at):
+            # as corrupt, so enqueue writes a whole entry over it.
+            logger.warning("survey queue: %s's queue file is missing a field; ignoring it", survey_id)
+            return None
 
     def write(self, entry: QueueEntry) -> None:
         _check_id(entry.survey_id)

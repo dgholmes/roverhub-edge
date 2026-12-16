@@ -1042,12 +1042,23 @@ async def test_on_lte_nothing_is_copied_and_wifi_resumes_mid_file(tmp_path):
 
     server.after_chunk = chunk
     gate = ru.UplinkGate(lambda: {"in_use": kind[0]})
-    up = uploader(server, tmp_path, paused=gate.blocked)
+    seen_blocked = threading.Event()
+
+    def paused():
+        blocked = gate.blocked()
+        if blocked and gate_hit.is_set():
+            seen_blocked.set()
+        return blocked
+
+    up = uploader(server, tmp_path, paused=paused)
 
     async def release():
-        while not gate_hit.is_set():
+        # Release the held chunk only once the watcher has read LTE as a
+        # pause -- never on a fixed sleep, which a loaded machine misses.
+        for _ in range(500):
+            if seen_blocked.is_set():
+                break
             await asyncio.sleep(0.01)
-        await asyncio.sleep(0.1)    # the watcher reads the pause and halts
         hold.set()
 
     asyncio.ensure_future(release())
