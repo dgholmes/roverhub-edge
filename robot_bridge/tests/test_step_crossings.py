@@ -310,3 +310,38 @@ async def test_without_leg_crossings_the_leg_is_walked_whole():
     fx = OlderEffects(gate)
     out = await run_program([leg()], fx, gate)
     assert out == RunOutcome("completed", None, 1) and fx.order == [("leg", "wp:b:go")]
+
+
+# --- end to end: what the console saves, as the bridge reads it ------------------------
+
+
+def test_a_console_drawn_coex_flight_reaches_the_split_through_every_layer():
+    """COEX's split level as Map › Zones saves it (frontend zoneGeometry: a
+    6 m wide, 1.7 m run polygon, the climb turned to go up the steps, landings
+    LANDING_GAP_M = 0.8 m off each end) -> shared MapZone -> map_sync's
+    zones.json -> nav_zones -> the gate accepts both landings at the default
+    0.4 m margin -> a straight path up the steps is one crossing."""
+    poly = [(0.0, 0.0), (6.0, 0.0), (6.0, 1.7), (0.0, 1.7)]
+    bottom, top = (3.0, -0.8), (3.0, 2.5)
+    saved = MapZone(zone_id="z-1", map_id="m", kind="stairs", label="관리실 앞 계단", polygon=poly, floor=0,
+                    stairs=StairsGeometry(bottom_xy_m=bottom, top_xy_m=top, lower_floor=0, upper_floor=0,
+                                          nav_crossing=True, rise_m=0.9, steps=6))
+    assert saved.stairs.crossing_problem() is None
+    doc = json.loads(map_sync.zones_document("m", [saved.model_dump(mode="json")]))
+    gate = nav_zones.NavZoneGate(nav_zones.parse_zones(doc), margin_m=0.4)
+    assert [z.zone_id for z in gate.crossings()] == ["z-1"]
+    assert gate.check(*bottom) is None and gate.check(*top) is None
+    assert gate.check(3.0, 0.8) == "in_stairs_zone: 관리실 앞 계단"
+
+    [crossing] = step_crossings.crossings_on_path([(3.0, -3.0), (3.0, 5.0)], gate.crossings())
+    assert crossing.direction == "up"
+    assert crossing.landing[:2] == pytest.approx(bottom)
+    [down] = step_crossings.crossings_on_path([(3.0, 5.0), (3.0, -3.0)], gate.crossings())
+    assert down.direction == "down" and down.landing[:2] == pytest.approx(top)
+
+
+def test_a_landing_on_the_zone_margin_is_refused_which_is_why_the_console_proposes_0_8_m():
+    poly = [[0.0, 0.0], [6.0, 0.0], [6.0, 1.7], [0.0, 1.7]]
+    raw = zone(polygon=poly, bottom_xy_m=[3.0, -0.4], top_xy_m=[3.0, 2.1])
+    gate = nav_zones.NavZoneGate(nav_zones.parse_zones(zones_doc(raw)), margin_m=0.4)
+    assert gate.check(3.0, -0.4) is not None
