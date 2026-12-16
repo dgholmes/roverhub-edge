@@ -6,7 +6,8 @@ LTE modem's own readings. Every command is faked here by argv
 Real read-only captures from rover-jetson, 2026-12-14: nmcli_wifi_list.txt,
 nmcli_dev.txt (DEVICE and TYPE of `nmcli -t dev`; wg-quick's wg0 is "tun"),
 ip_addr.txt, ip_route_get_1111.txt, iw_dev.txt and zte_ok.json (the ZTE
-dongle's reply body, verbatim). Reconstructed in the tools' documented
+dongle's reply body, verbatim); zte_data_use.json is the 0.0.61 query's reply,
+read-only, 2026-12-17 (no limit set on that stick). Reconstructed in the tools' documented
 formats: ip_route_default.txt, ip_route_get_wg.txt (documentation address
 203.0.113.7, not the real server), zte_blank.json, zte_login.html,
 mmcli_modem.json.
@@ -247,7 +248,8 @@ async def test_probe_failure_reports_unknown():
     assert report["wifi"] is None
     # A reader that could not read is not "no signal": every field None.
     assert report["lte"] == {"connected": None, "operator": None, "network_type": None,
-                             "bars": None, "rsrp_dbm": None, "snr_db": None, "source": "zte"}
+                             "bars": None, "rsrp_dbm": None, "snr_db": None, "source": "zte",
+                             "data_use": None}
 
 
 async def test_broker_address_unknown_reports_unknown():
@@ -406,3 +408,71 @@ async def test_refresh_does_not_overlap():
     await status.refresh()
     assert len(runner.calls) == 2 * one_read  # the overlapping call added no probes
     assert calls_during <= one_read
+
+
+# --- 0.0.61: LTE data use ------------------------------------------------------
+
+def test_zte_query_asks_for_the_counters_and_no_identifier():
+    from network_status import ZTE_QUERY
+    for field in ("monthly_tx_bytes", "monthly_rx_bytes", "data_volume_limit_switch",
+                  "data_volume_limit_size", "data_volume_limit_unit", "traffic_clear_date"):
+        assert field in ZTE_QUERY
+    lowered = ZTE_QUERY.lower()
+    for ident in ("imsi", "iccid", "imei", "msisdn", "phone", "sim_"):
+        assert ident not in lowered
+
+
+def test_zte_data_use_from_the_real_reply():
+    lte = parse_zte(_fix("zte_data_use.json"))
+    assert lte.data_use is not None
+    assert lte.data_use.sent_bytes == 46772561603
+    assert lte.data_use.received_bytes == 2077243115
+    assert lte.data_use.limit_bytes is None  # the switch is "0": none set
+    assert lte.data_use.reset_day == 1
+    assert lte.bars == 5 and lte.operator == "KT"
+
+
+def test_zte_reply_without_counters_has_no_data_use():
+    assert parse_zte(_fix("zte_ok.json")).data_use is None
+    assert parse_zte('{"monthly_tx_bytes":"","monthly_rx_bytes":""}').data_use is None
+
+
+def test_zte_blank_or_odd_counters_are_unknown_not_zero():
+    lte = parse_zte('{"monthly_tx_bytes":"12","monthly_rx_bytes":"x","traffic_clear_date":"40"}')
+    assert lte.data_use.sent_bytes == 12
+    assert lte.data_use.received_bytes is None
+    assert lte.data_use.reset_day is None
+
+
+def test_zte_limit_read_only_when_switched_on_and_by_data():
+    base = '"monthly_tx_bytes":"1","monthly_rx_bytes":"1"'
+    on = parse_zte('{%s,"data_volume_limit_switch":"1","data_volume_limit_unit":"data",'
+                   '"data_volume_limit_size":"100_1024"}' % base)
+    assert on.data_use.limit_bytes == 100 * 1024 ** 3
+    mb = parse_zte('{%s,"data_volume_limit_switch":"1","data_volume_limit_unit":"data",'
+                   '"data_volume_limit_size":"500_1"}' % base)
+    assert mb.data_use.limit_bytes == 500 * 1024 ** 2
+    for switch, unit, size in (("0", "data", "100_1024"), ("1", "time", "100_1024"),
+                               ("1", "data", "100"), ("1", "data", "100_7"), ("1", "data", "0_1024")):
+        lte = parse_zte('{%s,"data_volume_limit_switch":"%s","data_volume_limit_unit":"%s",'
+                        '"data_volume_limit_size":"%s"}' % (base, switch, unit, size))
+        assert lte.data_use.limit_bytes is None, (switch, unit, size)
+
+
+async def test_report_carries_data_use_and_validates():
+    status = NetworkStatus(lambda: "10.0.12.116", "zte", "http://192.168.0.1",
+                           runner=FakeRunner(_jetson_outputs()),
+                           http_get=lambda url, headers, timeout: _fix("zte_data_use.json"))
+    await status.refresh()
+    report = status.report()
+    NetworkReport.model_validate(report)
+    assert report["lte"]["data_use"] == {"sent_bytes": 46772561603, "received_bytes": 2077243115,
+                                         "limit_bytes": None, "reset_day": 1}
+    flat = str(report).lower()
+    for ident in ("imsi", "iccid", "imei", "msisdn"):
+        assert ident not in flat
+
+
+def test_modemmanager_reports_no_data_use():
+    lte = parse_mmcli(_fix("mmcli_modem.json"))
+    assert lte.data_use is None
