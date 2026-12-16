@@ -397,7 +397,7 @@ def apply(root: Path, config, protect: Iterable[Path] = (), dry_run: bool = Fals
 
 
 def server_confirms_marker(status, copied: Dict[str, Tuple[int, str]]) -> bool:
-    """GET /surveys/{id}/recording's answer says complete, with exactly the
+    """GET /surveys/{id}/recording's answer says complete, with every one of the
     marker's files, each complete with the same size and sha256."""
     if not isinstance(status, dict) or status.get("complete") is not True:
         return False
@@ -405,7 +405,9 @@ def server_confirms_marker(status, copied: Dict[str, Tuple[int, str]]) -> bool:
     if not isinstance(files, list) or not copied:
         return False
     theirs = {f.get("path"): f for f in files if isinstance(f, dict)}
-    if set(theirs) != set(copied) or len(theirs) != len(files):
+    # The server may hold more than the marker lists: since 2026-12-16 it keeps
+    # complete files a robot stopped listing (an original is never deleted).
+    if not set(copied) <= set(theirs) or len(theirs) != len(files):
         return False
     return all(theirs[p].get("complete") is True and theirs[p].get("size") == size
                and str(theirs[p].get("sha256", "")).lower() == sha.lower()

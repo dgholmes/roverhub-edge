@@ -289,7 +289,9 @@ def test_server_confirms_marker():
     assert not retention.server_confirms_marker(other, copied)
     extra = {"complete": True, "files": ok["files"] + [{"path": "map.pcd", "size": 1, "sha256": "e" * 64,
                                                         "complete": True}]}
-    assert not retention.server_confirms_marker(extra, copied)
+    assert retention.server_confirms_marker(extra, copied)  # the server keeps files a robot stopped listing
+    missing = {"complete": True, "files": []}
+    assert not retention.server_confirms_marker(missing, copied)
     assert retention.server_verifier(SimpleNamespace(cloud_api_url="")) is None
 
 
