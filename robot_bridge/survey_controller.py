@@ -1489,6 +1489,13 @@ class SurveyController:
                                      f"the recording of survey {survey_id!r} is no longer on the robot, "
                                      "so it cannot be processed")
             doc = await asyncio.to_thread(_read_survey_json, sdir)
+            if doc.get("merge"):
+                # The queue keeps only QUEUE_PARAM_KEYS, so a merge processed
+                # from it would replace the floor. Failed, so it is not tried again.
+                why = ("this survey was added to a map, so it is not processed from the queue -- "
+                       "use Process again on it")
+                self._queue_call("mark", survey_id, "failed", error=why)
+                raise SurveyRejected("REJECTED_SURVEY_MERGE_NOT_QUEUED", why)
             entry = self._queue_call("read", survey_id)
             run = self._queued_params(survey_id, doc, getattr(entry, "params", None) or {}, sdir)
             self._params = run
@@ -1885,7 +1892,10 @@ class SurveyController:
         elif later:
             logger.warning("survey %s: Stop & save later, but this bridge has no queue; processing now",
                            params.survey_id)
-        self._run_kind = "after_stop"
+        # A survey added to a map (0.0.57) is never a queue run: entered in the
+        # queue, a restart would put it back in line, and the queue would then
+        # process it without its merge, as a plain new map of the floor.
+        self._run_kind = None if getattr(params, "merge", False) else "after_stop"
         await self._process(sdir, params)
 
     async def _process(self, sdir: Path, params, rebuild: bool = False, reprocess: bool = False,
