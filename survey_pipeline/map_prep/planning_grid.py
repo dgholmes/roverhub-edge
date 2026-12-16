@@ -812,6 +812,45 @@ def track_tilt_deg(xyz: "np.ndarray") -> float:
     return math.degrees(math.atan(math.hypot(a, b)))
 
 
+# The floor the robot stood on: cloud points within this of its path (m), in
+# this band below the lidar's path (m). Matches the backend's
+# maps/survey.py TRACK_GUIDE_MARGIN_M / TRACK_GUIDE_BAND_M.
+WALKED_FLOOR_MARGIN_M = 3.0
+WALKED_FLOOR_BAND_M = (0.2, 2.0)
+WALKED_FLOOR_CELL_M = 1.0
+
+
+def walked_floor_mask(cloud: "np.ndarray", track: Optional["np.ndarray"]) -> "np.ndarray":
+    """Which cloud points can be the floor under the walk (a bool mask; all
+    False without a track): within WALKED_FLOOR_MARGIN_M of the path, on a
+    WALKED_FLOOR_CELL_M grid, and WALKED_FLOOR_BAND_M below the path's median
+    height."""
+    if track is None or not len(track) or not len(cloud):
+        return np.zeros(len(cloud), dtype=bool)
+    path_z = float(np.median(track[:, 3]))
+    mask = (cloud[:, 2] > path_z - WALKED_FLOOR_BAND_M[1]) & (cloud[:, 2] < path_z - WALKED_FLOOR_BAND_M[0])
+    if not mask.any():
+        return mask
+    cell = WALKED_FLOOR_CELL_M
+    reach = int(math.ceil(WALKED_FLOOR_MARGIN_M / cell))
+    lo = track[:, 1:3].min(axis=0) - (reach + 1) * cell
+    shape = (np.ceil((track[:, 1:3].max(axis=0) + (reach + 1) * cell - lo) / cell).astype(int) + 1)
+    walked = np.zeros(tuple(shape), dtype=bool)
+    ij = ((track[:, 1:3] - lo) / cell).astype(int)
+    walked[ij[:, 0], ij[:, 1]] = True
+    grown = walked.copy()
+    for dx in range(-reach, reach + 1):
+        for dy in range(-reach, reach + 1):
+            if dx * dx + dy * dy <= reach * reach:
+                grown |= np.roll(np.roll(walked, dx, axis=0), dy, axis=1)
+    pts = ((cloud[mask, :2] - lo) / cell).astype(int)
+    inside = (pts >= 0).all(axis=1) & (pts[:, 0] < shape[0]) & (pts[:, 1] < shape[1])
+    near = np.zeros(len(pts), dtype=bool)
+    near[inside] = grown[pts[inside, 0], pts[inside, 1]]
+    mask[mask] = near
+    return mask
+
+
 def fit_floor_plane(xyz: "np.ndarray", cell_m: float = PLANE_CELL_M,
                     percentile: float = PLANE_PERCENTILE, inlier_m: float = PLANE_INLIER_M,
                     min_points_per_cell: int = 5, min_cells: int = PLANE_MIN_CELLS,
@@ -1294,7 +1333,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     # into every map it saves (5.7 deg on the Venue survey), and one floor height
     # for a tilted building fills the low band with floor at one end and lifts
     # real obstacles out of it at the other.
-    plane = fit_floor_plane(cloud)
+    # Fitted where the robot walked first (walked_floor_mask): a whole cloud
+    # with returns below its floor (glass, polished stone -- the 2026-12-16
+    # COEX B1 survey) fits a tilted plane on a floor levelled to 0.012 deg.
+    walked = walked_floor_mask(cloud, track)
+    plane = fit_floor_plane(cloud[walked]) if walked.any() else None
+    if plane is not None:
+        plane["fitted_on"] = "walked floor"
+    else:
+        plane = fit_floor_plane(cloud)
+        if plane is not None:
+            plane["fitted_on"] = "whole cloud"
     if plane is not None:
         plane = {k: (round(v, 6) if isinstance(v, float) else v) for k, v in plane.items()}
         centre = (frame.origin[0] + frame.width * frame.resolution / 2,
