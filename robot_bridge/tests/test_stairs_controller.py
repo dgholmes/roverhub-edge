@@ -849,6 +849,7 @@ async def test_an_estop_at_the_top_whose_floor_swap_fails_says_so_and_calls_no_h
 async def test_level_ground_where_a_flight_should_be_stops_before_turning():
     rig = Rig()
     rig.world.on_flight_xy = lambda: False   # flat floor: the wrong floor, or a misplaced entry
+    rig.world.z_frozen = True                # ... whose height never changes (SHORT FLIGHTS' cue)
     with pytest.raises(RuntimeError, match="no climb"):
         await run(rig)
     assert rig.world.x < 1.0
@@ -1902,3 +1903,27 @@ async def test_a_line_up_turn_counts_no_progress_only_after_its_first_drive_has_
     await rig2.controller.run_primitives((Straight(-0.40),))
     assert switched2
     assert rig2.world.x == pytest.approx(-0.2 - 0.40, abs=0.05)
+
+
+# --- SHORT FLIGHTS (2026-12-16): the body walks the flight flat ------------------------
+
+
+async def test_a_flight_the_body_walks_flat_ends_by_height_not_no_climb():
+    """The RL gait can keep the body within a few degrees on a short flight:
+    the height (odometry z) is then what says it climbed, and the flight ends
+    on level ground and the run as usual (spec 2026-12-16 short flights)."""
+    rig = Rig()
+    rig.world.pitch_fn = lambda world: 3.0 if world.on_flight_xy() else 0.0
+    await run(rig)
+    assert rig.world.x < 0.0 and abs(rig.world.y - 1.2) < 0.25
+    [(floor, _pose, _internal)] = rig.switched
+    assert floor == 1
+
+
+def test_height_moved_is_false_without_heights():
+    assert sc._height_moved(SimpleNamespace(z=0.0), SimpleNamespace(z=0.09), sc.CLIMB_DZ_M)
+    assert sc._height_moved(SimpleNamespace(z=0.0), SimpleNamespace(z=-0.09), sc.CLIMB_DZ_M)
+    assert not sc._height_moved(SimpleNamespace(z=0.0), SimpleNamespace(z=0.05), sc.CLIMB_DZ_M)
+    assert not sc._height_moved(SimpleNamespace(z=None), SimpleNamespace(z=1.0), sc.CLIMB_DZ_M)
+    assert not sc._height_moved(SimpleNamespace(z=float("nan")), SimpleNamespace(z=1.0), sc.CLIMB_DZ_M)
+    assert not sc._height_moved(None, SimpleNamespace(z=1.0), sc.CLIMB_DZ_M)

@@ -1841,6 +1841,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             staircase_lookup=sender.lookup_staircase,
             # A descent's anchor: the running map's floor placements.
             building_placements=active_placements,
+            # Short flights on a route leg (0.0.59): both switches, as the
+            # flight is a Stairs step.
+            step_crossing_enabled=config.step_crossing_enabled and config.stairs_enabled,
         ),
         make_reporter_factory(config, connection,
                               on_event=run_tracer.on_event if run_tracer is not None else None),

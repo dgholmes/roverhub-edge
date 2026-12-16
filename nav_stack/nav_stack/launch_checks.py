@@ -388,3 +388,26 @@ def tf2_deadlock_problem(package_xml: str) -> str | None:
             "then steers from a frozen pose, or fails every path with '\"map\" ... "
             "does not exist'. Upgrade it first: "
             "sudo apt install --only-upgrade ros-humble-tf2")
+
+
+def crossings_settings(crossings: str, planning_map: str) -> tuple:
+    """crossings:=<value> -> (crossings_file, crossings_floor) for cloud_to_scan
+    and scan_restamp (0.0.59, short flights; nav_stack/crossing_mask.py).
+
+    false (the default): ("", 0) -- no point or beam is ever dropped. true:
+    the zones.json beside the planning grid (map_sync writes it there), and
+    the floor the grid is for (floor<i>_planning.yaml, else 0). A crossing is
+    still only a stairs zone the console marked and the rule accepts; this
+    switch lets the live layers honour one. Strict, as obstacle_cloud_enabled:
+    anything not plainly true or false is refused."""
+    from nav_stack.crossing_mask import floor_of
+
+    value = crossings.strip().lower()
+    if value in _FALSE:
+        return "", 0
+    if value not in _TRUE:
+        raise ValueError(f"crossings must be true or false, not {crossings!r}")
+    if not planning_map:
+        raise ValueError("crossings:=true needs planning_map: the zones.json beside it is where the flights are")
+    import os
+    return os.path.join(os.path.dirname(planning_map), "zones.json"), floor_of(planning_map)

@@ -128,6 +128,7 @@ from run_gait import RunGait, trim_path
 from run_reporter import RunReporter
 from stairs_controller import STAIRS_GAIT
 from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, as_outcome, run_stairs
+import step_crossings
 from shared.schemas.bridge_status import ActiveRun
 from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, NavGotoParams
 from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
@@ -343,6 +344,11 @@ class ExecutorHost(Protocol):
     async def stairs(self, step, owner: str, may_continue: Callable[[], bool], resume=None) -> StairsOutcome:
         """One attempt at a Stairs step as `owner` (0.0.21). `may_continue()`
         is False once the run is paused or stopped."""
+        ...
+
+    async def leg_crossings(self, step: NavStep) -> list:
+        """The reviewed short flights (step_crossings.Crossing) the leg's plan
+        crosses, in order (0.0.59). Optional: a host without it splits no leg."""
         ...
 
 
@@ -628,6 +634,21 @@ class _Effects:
         finally:
             # However it ends -- confirmed, timed out, paused, stopped, raised.
             ex._update(run, waiting_for=None, waiting_reason=None, waiting_until=None)
+
+    async def leg_crossings(self, step: NavStep) -> list:
+        """The leg split at the short flights its plan crosses (0.0.59;
+        step_crossings): [] for a leg walked whole -- the run's approach, a
+        host without crossings, or anything that goes wrong working it out
+        (the leg then walks as before, and the supervisor still stops a walk
+        that enters a stairs zone)."""
+        ask = getattr(self._ex._host, "leg_crossings", None)
+        if ask is None or step.blockId == "approach":
+            return []
+        try:
+            return list(await ask(step))
+        except Exception:
+            logger.exception("working out the flights leg %s crosses failed; walking it whole", step.blockId)
+            return []
 
     async def stairs(self, step, resume=None) -> StairsOutcome:
         ex, run = self._ex, self._run
@@ -2375,7 +2396,11 @@ class BridgeExecutorHost(ExecutorHost):
         arrival_settle_s: float = ARRIVAL_SETTLE_S,
         staircase_lookup: Optional[Callable[[str], object]] = None,
         building_placements: Optional[Callable[[], object]] = None,
+        step_crossing_enabled: bool = False,
     ) -> None:
+        # Short flights on a route leg (0.0.59): STEP_CROSSING_ENABLED and
+        # STAIRS_ENABLED both, decided in main.
+        self._step_crossing_enabled = step_crossing_enabled
         # A whole staircase (StairsStep.staircaseId, 0.0.45): this bridge's own
         # staircases file (staircases.py), never the step's word.
         self._staircase_lookup = staircase_lookup
@@ -2553,6 +2578,37 @@ class BridgeExecutorHost(ExecutorHost):
         holds control and the E-Stop is not latched. The sender's gate checks
         it all again; this only keeps a stopped leg from trying."""
         return self._safety.control_owner == owner and not self._safety.estop_active
+
+    async def leg_crossings(self, step: NavStep) -> list:
+        """The crossing flights on the active floor that the leg crosses, in
+        order (step_crossings.crossings_on_path): along its drawn path, else
+        the relay's static plan from where the robot stands. [] when off, with
+        no zones, no crossing flights, no position, no plan, or with the robot
+        already standing in a flight (it is not split from there)."""
+        gate = self._zone_gate
+        if not self._step_crossing_enabled or gate is None:
+            return []
+        zones = gate.crossings()
+        if not zones:
+            return []
+        here = self.position_xy()
+        if here is None:
+            return []
+        inside = step_crossings.robot_in_flight(here, zones)
+        if inside is not None:
+            logger.warning("leg %s starts with the robot in flight %s: not split", step.blockId, inside.name)
+            return []
+        path = getattr(step.goal, "path", None)
+        if path:
+            route = [here] + [tuple(p) for p in path]
+        else:
+            ask = getattr(self._nav, "static_route", None) if self._nav is not None else None
+            route = await ask((step.goal.x_m, step.goal.y_m), here) if ask is not None else None
+        found = step_crossings.crossings_on_path(route, zones)
+        if found:
+            logger.warning("leg %s crosses %s", step.blockId,
+                           ", ".join(f"{c.name} ({c.direction})" for c in found))
+        return found
 
     async def plan_length(self, goal, start=None):
         """The relay's path length to `goal` (nav_link.PlanLength), or None

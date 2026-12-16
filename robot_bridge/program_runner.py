@@ -952,6 +952,25 @@ async def run_program(
             note(step, "failed", r.reason)
             return _Halt(result, run_reason)  # type: ignore[arg-type]
 
+    async def run_split_leg(step: NavStep) -> Optional[_Halt]:
+        """A route leg, split at the short flights its plan crosses (0.0.59;
+        step_crossings): for each, a leg to the near landing and the flight as
+        a Stairs step; then the leg itself from the far landing. Each piece is
+        an ordinary run_leg / run_flight, so its retries, pauses, redo and the
+        run's end are exactly a leg's and a Stairs step's. An effects object
+        without leg_crossings, or no crossings: the leg as before."""
+        ask = getattr(fx, "leg_crossings", None)
+        crossings = await ask(step) if ask is not None else []
+        if not crossings:
+            return await run_leg(step)
+        import step_crossings  # the runner's only use of it
+        parts, rest = step_crossings.split_leg(step, crossings)
+        for part in parts:
+            h = await (run_leg(part.step) if part.kind == "approach" else run_flight(part.step))
+            if h:
+                return h
+        return await run_leg(rest)
+
     async def run_list(lst: List[ProgramStep]) -> Optional[_Halt]:
         for step in lst:
             h = await run_step(step)
@@ -1099,7 +1118,7 @@ async def run_program(
             return None
 
         if step.kind == "navigate":
-            return await run_leg(step)
+            return await run_split_leg(step)
 
         if step.kind == "stairs":
             return await run_flight(step)

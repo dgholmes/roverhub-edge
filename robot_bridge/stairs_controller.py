@@ -206,6 +206,13 @@ BASELINE_MAX_DEG = stairs_level.BASELINE_MAX_DEG
 # CLIMB_CHECK_M of a flight (or CLIMB_CHECK_FRACTION of a short one), or it is
 # not on these stairs (wrong floor, misplaced entry) and stops on level ground.
 CLIMB_PITCH_DEG = 10.0
+# SHORT FLIGHTS (2026-12-16, spec short flights in nav): a flight of 2-3 steps
+# that the RL gait walks with the body nearly flat may never pitch
+# CLIMB_PITCH_DEG. Odometry height changed by this much since the flight began
+# (half a riser) also counts as climbed -- and as the level watch's deep
+# excursion -- so such a flight ends on level ground and 80 % of the run
+# instead of "no climb". A floor that is really level never moves the height.
+CLIMB_DZ_M = 0.08
 CLIMB_CHECK_M = 1.0
 CLIMB_CHECK_FRACTION = 0.6
 # A robot left on a flight after a hold is off it once level for LEVEL_HOLD_S
@@ -672,6 +679,17 @@ def turn_progress_needed_deg(left_deg: float) -> float:
     go must make in ALIGN_NO_PROGRESS_S not to be blocked."""
     return max(ALIGN_MIN_TURN_PROGRESS_DEG,
                min(ALIGN_NO_PROGRESS_DEG, 0.5 * (abs(left_deg) - ALIGN_TURN_DONE_DEG)))
+
+
+def _height_moved(start: Any, odom: Any, dz_m: float) -> bool:
+    """Odometry height changed by at least `dz_m` since `start` (SHORT
+    FLIGHTS). False whenever either height is missing or not finite."""
+    z0, z = getattr(start, "z", None), getattr(odom, "z", None)
+    if not isinstance(z0, (int, float)) or not isinstance(z, (int, float)):
+        return False
+    if not (math.isfinite(z0) and math.isfinite(z)):
+        return False
+    return abs(z - z0) >= dz_m
 
 
 def _wrap(angle: float) -> float:
@@ -2168,6 +2186,12 @@ class StairsController:
             pitch_deg = abs(self._rel_pitch_deg(odom))  # type: ignore[arg-type]
             if pitch_deg >= CLIMB_PITCH_DEG:
                 climbed = True
+            elif not climbed and _height_moved(start_odom, odom, CLIMB_DZ_M):
+                # SHORT FLIGHTS: risen or fallen half a riser with the body flat.
+                climbed = True
+                watch.deep_seen = True
+                logger.warning("stairs flight %d: climbing by height (%.2f m) with the body at %.1f deg",
+                               i + 1, odom.z - start_odom.z, pitch_deg)  # type: ignore[union-attr]
             elif not climbed and travelled >= climb_check_m:
                 # Level all the way: these are not the stairs it was sent to.
                 await self._driver.stop()

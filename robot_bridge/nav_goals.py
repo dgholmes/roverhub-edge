@@ -1608,6 +1608,25 @@ class NavGoalController:
         kwargs = {} if timeout_s is None else {"timeout_s": timeout_s}
         return await self._link.plan_length(goal, start=start, **kwargs)
 
+    async def static_route(self, goal, start=None) -> Optional[list]:
+        """The leg's static plan to `goal` (x, y) from `start` or the robot:
+        the planning grid alone, no live obstacles (route_options static, as
+        the door prompts use). A list of (x, y) map points, or None when there
+        is none or the relay does not answer (step_crossings, 0.0.59)."""
+        robot = start if start is not None else (self._robot_xy() or self._origin)
+        if robot is None:
+            return None
+        try:
+            answer = await self._link.route_options(
+                robot, (goal[0], goal[1]), block_m=0.0, inflate_m=nav_stuck.INFLATE_M,
+                budget_s=nav_stuck.OPTIONS_BUDGET_S, static=True)
+        except NavLinkError as exc:
+            logger.info("no static plan to (%.2f, %.2f): %s", goal[0], goal[1], exc)
+            return None
+        if not answer.routes:
+            return None
+        return [tuple(p) for p in answer.routes[0].points]
+
     def now(self) -> float:
         """This controller's clock: the one NavLink stamps its samples with."""
         return self._clock()

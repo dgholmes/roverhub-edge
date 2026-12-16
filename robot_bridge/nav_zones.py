@@ -68,6 +68,7 @@ loader reading the file.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -89,6 +90,24 @@ MIN_AREA_M2 = 1e-6
 # reads only its file, and a device's shared/ may lag the bridge).
 STAIRS_MIN_RUN_M = 0.3
 STAIRS_MAX_LENGTH_M = 30.0
+# 0.0.59, short flights a route leg crosses (split levels): the same numbers
+# as shared/schemas/maps.py StairsGeometry.crossing_problem, mirrored for the
+# same reason (tests/test_step_crossings.py pins the two together).
+SHORT_FLIGHT_MAX_RISE_M = 2.5
+SHORT_FLIGHT_MAX_LISTED_RISE_M = 6.0
+STAIRS_MAX_RISER_M = 0.22
+STAIRS_MAX_PITCH_DEG = 35.0
+STAIRS_MAX_STEPS_PER_FLIGHT = 20
+STAIRS_MAX_LISTED_STEPS = 60
+# Why a flight may not be crossed (shared CrossingProblem). Not leg reasons:
+# they never end a walk, they keep a zone a no-go.
+CROSSING_NOT_ENABLED = "not_enabled"
+CROSSING_BETWEEN_FLOORS = "between_floors"
+CROSSING_RISE_UNKNOWN = "rise_unknown"
+CROSSING_RISE_TOO_HIGH = "rise_too_high"
+CROSSING_TOO_STEEP = "too_steep"
+CROSSING_RISER_TOO_HIGH = "riser_too_high"
+CROSSING_TOO_MANY_STEPS = "too_many_steps"
 
 Point = tuple[float, float]
 
@@ -171,6 +190,31 @@ class StairsLandings:
     length_m: Optional[float]
     lower_floor: Optional[int]
     upper_floor: Optional[int]
+    # 0.0.59: a route leg may cross it (crossing_problem() None). Defaults, so
+    # every caller that builds landings without them gets a plain flight.
+    nav_crossing: bool = False
+    rise_m: Optional[float] = None
+    steps: Optional[int] = None
+
+    def crossing_problem(self) -> Optional[str]:
+        """shared StairsGeometry.crossing_problem, mirrored: why a route leg
+        may NOT cross this flight, or None."""
+        if not self.nav_crossing:
+            return CROSSING_NOT_ENABLED
+        if (self.lower_floor is not None and self.upper_floor is not None
+                and self.lower_floor != self.upper_floor):
+            return CROSSING_BETWEEN_FLOORS
+        if self.rise_m is None:
+            return CROSSING_RISE_UNKNOWN
+        if self.rise_m > SHORT_FLIGHT_MAX_RISE_M:
+            return CROSSING_RISE_TOO_HIGH
+        if math.degrees(math.atan2(self.rise_m, self.walk_length_m)) > STAIRS_MAX_PITCH_DEG:
+            return CROSSING_TOO_STEEP
+        if self.steps is not None and self.rise_m / self.steps > STAIRS_MAX_RISER_M:
+            return CROSSING_RISER_TOO_HIGH
+        if self.steps is not None and self.steps > STAIRS_MAX_STEPS_PER_FLIGHT:
+            return CROSSING_TOO_MANY_STEPS
+        return None
 
     @property
     def run_m(self) -> float:
@@ -201,6 +245,11 @@ class Zone:
     def name(self) -> str:
         """What the operator is told: the label, or the id when it has none."""
         return self.label or self.zone_id
+
+    @property
+    def crossable(self) -> bool:
+        """A stairs zone a route leg may cross (0.0.59, split levels)."""
+        return self.kind == STAIRS and self.stairs is not None and self.stairs.crossing_problem() is None
 
 
 def _excludes(zone: Zone, x: float, y: float, margin_m: float) -> bool:
@@ -239,6 +288,10 @@ class ZoneSet:
         """The stairs zone with this id, or None (unknown, or another kind)."""
         return next((zone for zone in self.stairs if zone.zone_id == zone_id
                      and zone.kind == STAIRS and zone.stairs is not None), None)
+
+    def crossings(self) -> tuple[Zone, ...]:
+        """The stairs zones a route leg may cross (0.0.59), in file order."""
+        return tuple(zone for zone in self.stairs if zone.crossable)
 
     @property
     def floors(self) -> tuple[int, ...]:
@@ -345,6 +398,26 @@ def _parse_stairs(where: str, raw, polygon: tuple[Point, ...]) -> StairsLandings
     if (landings.lower_floor is not None and landings.upper_floor is not None
             and landings.lower_floor > landings.upper_floor):
         raise NavZonesError(f"{where}: stairs.lower_floor is above stairs.upper_floor")
+    # 0.0.59, a crossing. Absent: a plain flight, as every older file.
+    crossing = raw.get("nav_crossing", False)
+    if type(crossing) is not bool:
+        raise NavZonesError(f"{where}: stairs.nav_crossing must be true or false, got {crossing!r}")
+    rise = raw.get("rise_m")
+    if rise is not None and not (_finite(rise) and 0 < rise <= SHORT_FLIGHT_MAX_LISTED_RISE_M):
+        raise NavZonesError(f"{where}: stairs.rise_m must be in (0, {SHORT_FLIGHT_MAX_LISTED_RISE_M:g}] m "
+                            f"or null, got {rise!r}")
+    steps = raw.get("steps")
+    if steps is not None and not (type(steps) is int and 1 <= steps <= STAIRS_MAX_LISTED_STEPS):
+        raise NavZonesError(f"{where}: stairs.steps must be 1..{STAIRS_MAX_LISTED_STEPS} or null, got {steps!r}")
+    if crossing or rise is not None or steps is not None:
+        landings = dataclasses.replace(landings, nav_crossing=crossing,
+                                       rise_m=None if rise is None else float(rise), steps=steps)
+        problem = landings.crossing_problem()
+        if crossing and problem is not None:
+            # Not an error: the zone stays a plain flight (no-go), as on a
+            # bridge that predates crossings. Said once, at load.
+            logger.warning("%s: marked for crossing but it may not be crossed (%s); it stays a no-go",
+                           where, problem)
     return landings
 
 
@@ -558,6 +631,13 @@ class NavZoneGate:
         if self.problem is not None or self.all_zones is None:
             return None
         return self.all_zones.stairs_zone(zone_id)
+
+    def crossings(self) -> tuple[Zone, ...]:
+        """The active floor's stairs zones a route leg may cross (0.0.59), or
+        none at all when the zones are not loaded."""
+        if self.problem is not None or self.zones is None:
+            return ()
+        return self.zones.crossings()
 
     def staircase(self, staircase_id: str) -> Optional[dict]:
         """The staircase with this id as staircases.json has it (FLOORS), or

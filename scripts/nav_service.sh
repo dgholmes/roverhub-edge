@@ -113,7 +113,7 @@ STOP_TERM_S=5
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
               NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z NAV_ODOM_DISTANCE_SCALE
               NAV_CONTROLLER NAV_REVERSE NAV_STRAFE NAV_LOCALISER NAV_CLOUD_PCD
-              NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
+              NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID NAV_CROSSINGS)
 
 # The range odom_tf accepts for its distance scale (odom_tf.DISTANCE_SCALE_MIN
 # / _MAX; tests/test_odom_tf.py keeps the three equal).
@@ -474,6 +474,17 @@ build_commands() {
             refuse "NAV_OBSTACLE_CLOUD=true needs NAV_NAV2=true: only Nav2's costmaps read it."
         fi
         LAUNCH_ARGS+=(obstacle_cloud:="$oc")
+    fi
+    # Short flights (nav.launch.py crossings:=, 0.0.59): true keeps reviewed
+    # crossing flights out of the live obstacle layers. Empty = the launch
+    # default, false.
+    if [ -n "${NAV_CROSSINGS:-}" ]; then
+        cr="$(printf '%s' "$NAV_CROSSINGS" | tr '[:upper:]' '[:lower:]')"
+        case "$cr" in
+            true|false|1|0) ;;
+            *) refuse "NAV_CROSSINGS must be true or false, not '$NAV_CROSSINGS'" ;;
+        esac
+        LAUNCH_ARGS+=(crossings:="$cr")
     fi
     # The controller (nav.launch.py controller:=, 2026-11-19): mppi or rpp.
     # Empty = the launch file's default, mppi.

@@ -97,7 +97,7 @@ from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller
                                      obstacle_memory_mode, planning_map_problem,
                                      planning_map_to_serve, reverse_enabled, reverse_problem,
                                      smoother_overlays, strafe_enabled, strafe_problem,
-                                     tf2_deadlock_problem)
+                                     tf2_deadlock_problem, crossings_settings)
 from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
 from nav_stack.tight_controller import SELECTOR_TOPIC, TIGHT, write_tight_base
 from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
@@ -176,6 +176,21 @@ def _choose_finder(context):
     return [SetLaunchConfiguration("finder", "true" if on else "false"),
             SetLaunchConfiguration("finder_pcd", finder_pcd),
             LogInfo(msg=f"nav.launch.py: 3-D finder {'ON' if on else 'OFF'} -- {why}")]
+
+
+def _crossings(context):
+    """Set crossings_file / crossings_floor (0.0.59, short flights): what
+    cloud_to_scan and scan_restamp read to keep a reviewed flight's steps out
+    of the live costmaps. Pure logic in launch_checks.crossings_settings."""
+    try:
+        path, floor = crossings_settings(LaunchConfiguration("crossings").perform(context),
+                                         LaunchConfiguration("planning_map").perform(context))
+    except ValueError as e:
+        raise RuntimeError(f"nav.launch.py: {e}") from None
+    return [SetLaunchConfiguration("crossings_file", path),
+            SetLaunchConfiguration("crossings_floor", str(floor)),
+            LogInfo(msg=(f"nav.launch.py: short flights ON -- {path}, floor {floor}" if path
+                         else "nav.launch.py: short flights OFF -- the live layers mark every step"))]
 
 
 def _obstacle_cloud_params(context, base, overlay):
@@ -352,6 +367,9 @@ def generate_launch_description() -> LaunchDescription:
     # nav2_quad.yaml again, or the rendered config/obstacle_cloud.yaml: set
     # by _obstacle_cloud_params before any node is created.
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
+    # Short flights (0.0.59): set by _crossings before any node starts.
+    crossing_params = {"crossings_file": LaunchConfiguration("crossings_file"),
+                       "crossings_floor": ParameterValue(LaunchConfiguration("crossings_floor"), value_type=int)}
     # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
     planning_map_served = LaunchConfiguration("planning_map_served")
     # Set by _controller_params (launch_checks.controller_server_overlays and
@@ -406,6 +424,10 @@ def generate_launch_description() -> LaunchDescription:
                               description="The chosen map's id, which each floor's cloud record must name"),
         DeclareLaunchArgument("floor_index", default_value="0",
                               description="The floor the 3-D nodes start on"),
+        DeclareLaunchArgument("crossings", default_value="false",
+                              description="true / false: keep reviewed short flights (stairs zones "
+                                          "marked for crossing in zones.json beside the planning "
+                                          "grid) out of the live obstacle layers (crossing_mask.py)"),
         DeclareLaunchArgument("obstacle_cloud", default_value="auto",
                               description="auto (on with nav2) / true / false: the live "
                                           "0.05-0.9 m obstacle band in both costmaps, plus "
@@ -512,6 +534,7 @@ def generate_launch_description() -> LaunchDescription:
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
         OpaqueFunction(function=_serve_planning_map),
+        OpaqueFunction(function=_crossings),
         OpaqueFunction(function=_controller_params,
                        kwargs={"base": params, "mppi": controller_mppi,
                                "reverse": reverse_overlay, "strafe": strafe_overlay,
@@ -533,12 +556,14 @@ def generate_launch_description() -> LaunchDescription:
                           "lidar_y": ParameterValue(LaunchConfiguration("lidar_y"),
                                                     value_type=float),
                           "lidar_z": ParameterValue(LaunchConfiguration("lidar_z"),
-                                                    value_type=float)}],
+                                                    value_type=float)},
+                         crossing_params],
              output="screen", respawn=True, respawn_delay=1.0),
         # The robot's /front_scan and /back_scan carry the robot's clock, not this
         # host's (~7 s ahead on 2026-11-10): every consumer reads these
         # re-stamped copies instead (scan_restamp.py).
         Node(package="nav_stack", executable="scan_restamp", name="scan_restamp",
+             parameters=[crossing_params],
              output="screen", respawn=True, respawn_delay=1.0),
 
         # ---- TF ----------------------------------------------------------
