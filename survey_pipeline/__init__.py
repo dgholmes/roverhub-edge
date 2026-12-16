@@ -28,8 +28,8 @@ from .common import (PipelineError, PipelineResult, side_for_stage, state_for_st
 from .config import PipelineConfig, PlanningOptions, RebuildOptions, survey_dir_for
 from .fastlio import save_fastlio_map
 from .rebuild import RebuildWatch
-from .runner import find_moving, process_survey, stop_rebuild
+from .runner import find_moving, process_survey, rebuild_running, stop_rebuild
 
 __all__ = ["PipelineConfig", "PipelineError", "PipelineResult", "PlanningOptions",
-           "RebuildOptions", "RebuildWatch", "find_moving", "process_survey", "save_fastlio_map",
+           "RebuildOptions", "RebuildWatch", "find_moving", "process_survey", "rebuild_running", "save_fastlio_map",
            "side_for_stage", "state_for_stage", "stop_rebuild", "survey_dir_for"]

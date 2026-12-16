@@ -369,6 +369,47 @@ async def test_a_pass_copies_newest_first_and_skips_the_active_and_running(tmp_p
     assert not (tmp_path / "cli" / retention.COPIED_FILE).exists()
 
 
+async def test_a_queued_or_processing_survey_is_copied_only_once_processed(tmp_path):
+    """Process first, upload second (spec 6.4): the survey queue's waiting
+    and running recordings are skipped; a processed one, one with no queue
+    file and one whose queue file is corrupt are copied."""
+    server = FakeServer()
+    for sid, state in (("queued", "queued"), ("running", "processing"), ("done", "processed"),
+                       ("plain", None), ("corrupt", "corrupt")):
+        d = make_survey(tmp_path, sid)
+        (d / "pipeline").mkdir(exist_ok=True)
+        if state == "corrupt":
+            (d / "pipeline" / "queue.json").write_text("{not json")
+        elif state is not None:
+            (d / "pipeline" / "queue.json").write_text(json.dumps({"survey_id": sid, "state": state}))
+    done = await uploader(server, tmp_path).pass_once(asyncio.Event())
+    assert set(done) == {"done", "plain", "corrupt"}
+    assert set(server.copies) == {"done", "plain", "corrupt"}
+    # Once processed, the next pass copies it.
+    (tmp_path / "queued" / "pipeline" / "queue.json").write_text(json.dumps({"state": "processed"}))
+    done = await uploader(server, tmp_path).pass_once(asyncio.Event())
+    assert "queued" in done and "queued" in server.copies
+
+
+async def test_busy_is_true_only_while_a_file_is_being_copied(tmp_path, monkeypatch):
+    """The survey queue waits on `busy` before its next recording (spec 6.4)."""
+    server = FakeServer()
+    make_survey(tmp_path, "one", started="2026-12-01T00:00:00+00:00")
+    up = uploader(server, tmp_path)
+    seen = []
+    real_run = ru.SurveyUpload.run
+
+    def spy_run(job):
+        seen.append(up.busy)
+        return real_run(job)
+
+    monkeypatch.setattr(ru.SurveyUpload, "run", spy_run)
+    assert up.busy is False
+    await up.pass_once(asyncio.Event())
+    assert seen == [True]
+    assert up.busy is False
+
+
 async def test_paused_uploads_nothing_then_goes_on_when_unpaused(tmp_path):
     server = FakeServer()
     make_survey(tmp_path)

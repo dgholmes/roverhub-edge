@@ -72,6 +72,34 @@ SKIP_MOVING_SEARCH ("Skip for now", while the stage is MOVING_STAGE): writes
   and a hand-run CLI retry is never skipped by a leftover. Allowed under
   the E-Stop latch, like STOP_SURVEY: it moves nothing.
 
+THE PROCESSING QUEUE (0.0.60, survey_queue.py; spec
+docs/superpowers/specs/2026-12-16-survey-processing-queue-design.md). The
+robot does at most one of: recording a survey, processing one.
+  * STOP_SURVEY save with process "later": saving as above, then `done` with
+    no map and `queued` set; the recording waits in
+    <survey>/pipeline/queue.json, with survey.json's floor, map, floor shape
+    and rebuild switch, for the queue runner (process_queued) or Process now.
+    Without the field (an older console) it processes at once, as before.
+  * Every run after Stop & save, and every queue run, keeps queue.json's
+    state truthful: processing, then processed (with the map) or failed
+    (with why). REPROCESS_SURVEY and FIND_MOVING leave the queue alone.
+  * START_SURVEY while a run after Stop & save or a queue run processes
+    TAKES IT OVER: the new survey's own checks first, then that recording is
+    queued again, its run cancelled and waited for (the pipeline child, the
+    rebuild's processes by node name and pids) for up to TAKEOVER_WAIT_S --
+    past that, REJECTED_SURVEY_BUSY with the recording still queued -- and
+    then the normal start. A rebuild still running is lost; a finished one
+    is reused by the next run. The ack carries {"took_over": "<id>"}. During
+    REPROCESS_SURVEY, its fetch, or FIND_MOVING, START_SURVEY is still
+    REJECTED_SURVEY_BUSY.
+  * A bridge restart that finds such a run interrupted puts it back in line
+    (`interrupted` + 1 in queue.json; on_interrupted_run hears it, so the
+    runner can pause auto) and publishes `idle`; its second interruption
+    fails it. Any other recording the queue still calls processing is
+    treated the same way.
+  * StartSurveyParams.rebuild False skips the rebuild for that survey, True
+    runs it on a device with SURVEY_REBUILD=0 (survey.json "rebuild").
+
 WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a second survey, or FIND_MOVING, while one is starting, recording or being
     processed (REJECTED_SURVEY_BUSY); REPROCESS_SURVEY then is
@@ -251,6 +279,22 @@ def _mount_doc(mount) -> dict:
     return {"x_m": float(mount[0]), "y_m": float(mount[1]), "yaw_deg": math.degrees(float(mount[2]))}
 # A refusal the pipeline's child reports as its result's error.
 REFUSAL_RE = re.compile(r"^(REJECTED_[A-Z_]+): (.+)$", re.S)
+# The processing queue (0.0.60, survey_queue.py). A new survey takes over a
+# processing run only when it was started by Stop & save or by the queue:
+# REPROCESS_SURVEY (one-off params, an ack that waits for its end), its fetch
+# from the server and FIND_MOVING are someone asking for that run, and stay
+# refused REJECTED_SURVEY_BUSY (spec 6.2).
+TAKEOVER_RUN_KINDS = frozenset({"after_stop", "queue"})
+# How long a takeover waits for the run it cancelled to be fully gone (the
+# pipeline child, the rebuild's FAST-LIO2, recorder and player) before it
+# refuses the new survey. The rebuild's own stop gives each process a few
+# seconds' grace and then kills it, so this is room to spare.
+TAKEOVER_WAIT_S = 30.0
+# survey.json's fields a queued recording is processed with later: what the
+# survey asked (spec 6.1), so the run is the one Stop & save would have made.
+QUEUE_PARAM_KEYS = ("survey_id", "name", "floor_index", "map_id", "floor_label", "floor_shape",
+                    "cameras", "rebuild")
+QUEUE_ERROR_MAX = 300
 
 
 class SurveyRejected(Exception):
@@ -299,8 +343,9 @@ class PipelineAdapter:
         self._config = config
 
     async def process_survey(self, survey_dir, params, report, **again):
-        """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords, and
-        the rebuild's `rebuild_watch` (survey_pipeline.runner.process_survey)."""
+        """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords, the
+        rebuild's `rebuild_watch`, and the survey's own rebuild switch
+        `rebuild_enabled` (0.0.60) (survey_pipeline.runner.process_survey)."""
         return await self._module.process_survey(survey_dir, params, report, config=self._config, **again)
 
     @property
@@ -320,6 +365,15 @@ class PipelineAdapter:
         if stop is None:
             return []
         return await stop(survey_dir, config=self._config)
+
+    async def rebuild_running(self, survey_dir) -> bool:
+        """Anything of a rebuild of `survey_dir` still running (by its node
+        name and pids, never the comm name). False on an older
+        survey_pipeline that cannot tell."""
+        look = getattr(self._module, "rebuild_running", None)
+        if look is None:
+            return False
+        return bool(await look(survey_dir))
 
     def state_for_stage(self, stage: str) -> str:
         return self._module.state_for_stage(stage)
@@ -780,6 +834,9 @@ class RebuildPreview:
         self._stats_at: Optional[float] = None
         # (poses, seconds played) when the first pose was heard.
         self._anchor: Optional[tuple] = None
+        # Set when a new survey took over the run this preview belongs to
+        # (0.0.60): whatever the dying run still hears is not shown.
+        self.orphaned = False
 
     # -- RebuildWatch --
     async def attempt_started(self, info: dict) -> bool:
@@ -841,7 +898,7 @@ class RebuildPreview:
 
     # -- the child --
     def _on_map(self, body: dict) -> None:
-        if self._attempt is None:
+        if self._attempt is None or self.orphaned:
             return
         self._c._publish_rebuild_map(body, self._attempt)
 
@@ -899,7 +956,8 @@ class RebuildPreview:
                                     used=self.used)
 
     def _show(self) -> None:
-        self._c._show_rebuild(self)
+        if not self.orphaned:
+            self._c._show_rebuild(self)
 
 
 def _accepts(fn, name: str) -> bool:
@@ -941,6 +999,9 @@ class SurveyController:
         nav_link=None,
         nav_map: Optional[Callable[[], Optional[dict]]] = None,
         lidar_mount: Optional[Callable[[], Any]] = None,
+        queue=None,
+        on_interrupted_run: Optional[Callable[[str], None]] = None,
+        takeover_wait_s: float = TAKEOVER_WAIT_S,
     ) -> None:
         self._schema = schema
         self.robot_id = robot_id
@@ -980,6 +1041,7 @@ class SurveyController:
         self._map_child: Optional[MapChild] = None
         self._map_seq = 0
         self._stop_requested: Optional[bool] = None  # None, or save?
+        self._stop_later = False  # with save: leave it queued (0.0.60)?
         # Called with the survey id once a survey is recording: the robot is
         # about to be driven with nothing localising it, so main clears the
         # saved position (pose_memory.invalidate). Never allowed to fail it.
@@ -1006,6 +1068,31 @@ class SurveyController:
         fields = getattr(schema.SurveyStatus, "model_fields", {})
         self._rebuild_fields = "rebuild" in fields and hasattr(schema, "SurveyRebuild")
         self._side_field = "stage_side" in fields
+        # The processing queue (0.0.60): survey_queue.QueueStore, or None (no
+        # queue: Stop & save "later" processes at once, and nothing is taken
+        # over). Called only from the event loop's thread -- it is not locked.
+        self._queue = queue
+        # Told the survey id of a run a restart interrupted and put back in
+        # line (the queue runner pauses auto on it, spec 6.4). Never allowed
+        # to fail recover().
+        self._on_interrupted_run = on_interrupted_run
+        self._takeover_wait_s = takeover_wait_s
+        # What started the processing that runs now (or ran last):
+        # "after_stop", "queue", "reprocess" or "find_moving". Only the first
+        # two can be taken over by a new survey.
+        self._run_kind: Optional[str] = None
+        self._queue_fields = "queued" in fields and "from_queue" in fields
+        # The processing run that is current: _process's token, its rebuild
+        # preview. A run a takeover cancelled is no longer current, and while
+        # it unwinds nothing it does may touch the controller's state.
+        self._run_token: Optional[object] = None
+        self._run_preview: Optional[RebuildPreview] = None
+        # A taken-over run that did not stop within the takeover's bound (or
+        # whose start() was itself cancelled mid-wait): this task waits for it
+        # and its rebuild to be gone, holding the status at `processing`
+        # ("stopping") until then, so the controller never looks free while
+        # anything of it runs.
+        self._unwinding: Optional[asyncio.Task] = None
 
     # -- what others read --
     @property
@@ -1024,7 +1111,29 @@ class SurveyController:
 
     @property
     def busy(self) -> bool:
-        return self._status.state in BUSY_STATES
+        return self._status.state in BUSY_STATES or self.unwinding
+
+    @property
+    def idle(self) -> bool:
+        """Nothing started, recorded, saved or processed now, and nothing
+        of a taken-over run still stopping: the queue runner may start a
+        queued recording."""
+        return not self.busy
+
+    def takeover_allowed(self) -> bool:
+        """Would a START_SURVEY now take over the processing run (spec
+        3.2)? Only a run after Stop & save or from the queue, while it
+        processes or uploads, and only with a queue to put it back in."""
+        return (self._queue is not None and self._status.state in ("processing", "uploading")
+                and self._run_kind in TAKEOVER_RUN_KINDS and not self.unwinding
+                # A survey added to a map (0.0.57) is never put back in the queue,
+                # which would process it later as a plain new map.
+                and not getattr(self._params, "merge", False))
+
+    @property
+    def unwinding(self) -> bool:
+        """A taken-over run is still stopping (its status stays busy)."""
+        return self._unwinding is not None and not self._unwinding.done()
 
     @property
     def drive_blocked(self) -> bool:
@@ -1105,6 +1214,9 @@ class SurveyController:
             "survey_dir": str(self._root / params.survey_id),
             "state": self._status.state, "cameras": params.cameras,
             "started_at": self._status.started_at,
+            # 0.0.60: a restart re-queues an interrupted run only when it was
+            # one the queue owns (after Stop & save, or the queue's own).
+            "run_kind": self._run_kind if self._status.state in ("processing", "uploading") else None,
         }
         try:
             _atomic_write(self._state_file, json.dumps(record))
@@ -1122,7 +1234,16 @@ class SurveyController:
     async def recover(self) -> None:
         """At bridge start, before any command: a survey the previous bridge
         left is ended -- recorders stopped, recording kept, pause removed,
-        `failed` published. With none, the idle status is published once."""
+        `failed` published. With none, the idle status is published once.
+
+        With the processing queue (0.0.60, spec 6.4): a run after Stop & save
+        or from the queue that the restart interrupted goes back in line
+        instead (`queued`, one more `interrupted` in queue.json), the
+        on_interrupted_run hook hears its id, and the status is `idle`. Its
+        second interruption fails it. Any other recording the queue still
+        calls `processing` (a crash before survey-active.json was written, a
+        clean shutdown, which removes it) is treated the same way, so nothing
+        holds a recording for ever."""
         try:
             record = json.loads(self._state_file.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1134,12 +1255,14 @@ class SurveyController:
             if self._pause.engaged:
                 logger.warning("survey: removing a pause file no survey owns (%s)", self._pause.path)
             self._pause.release()
+            self._requeue_orphans(skip=None)
             self._hold_detection(release=True)
             self._publish()
             return
         stamp = record.get("stamp")
         kept = record.get("survey_dir")
         was = record.get("state", "recording")
+        sid = record.get("survey_id") if isinstance(record.get("survey_id"), str) else None
         logger.error("survey %s was %s when the bridge stopped; ending it", record.get("survey_id"), was)
         if stamp and was in LIDAR_HELD_STATES:
             try:
@@ -1156,11 +1279,28 @@ class SurveyController:
                     await stop(Path(kept))
                 except Exception:  # noqa: BLE001 -- never stop the bridge starting
                     logger.exception("survey: stopping the previous rebuild failed")
+        requeued = None
+        if was in ("processing", "uploading") and record.get("run_kind") not in ("reprocess", "find_moving"):
+            # A `queued` entry counts too when the record says the queue owned
+            # the run: a power cut between the entry being written and the
+            # run marking it (or mid-takeover) must not skip the guard.
+            requeued = self._interrupt(sid, queued_too=record.get("run_kind") in TAKEOVER_RUN_KINDS)
         self._pause.release()
         self._forget()
+        self._requeue_orphans(skip=sid)
+        if requeued is not None and requeued.state == "queued":
+            logger.warning("survey %s: processing was interrupted by the restart; it is queued again "
+                           "(interrupted %d time(s))", sid, requeued.interrupted)
+            self._status = self._schema.SurveyStatus(robot_id=self.robot_id, site_id=self.site_id,
+                                                     state="idle", updated_at=utc_now().isoformat())
+            self._hold_detection(release=True)
+            self._publish()
+            return
         where = f" -- the recording is kept ({kept})" if kept else ""
         reason = ("the bridge restarted while the map was being processed" if was in ("processing", "uploading")
                   else "the bridge restarted during the survey")
+        if requeued is not None:
+            reason = f"the bridge restarted while the map was being processed, and {requeued.error}"
         self._status = self._schema.SurveyStatus(
             robot_id=self.robot_id, site_id=self.site_id, state="failed",
             survey_id=record.get("survey_id"), name=record.get("name"),
@@ -1169,15 +1309,244 @@ class SurveyController:
         self._hold_detection(release=True)
         self._publish()
 
-    # -- START_SURVEY --
-    async def start(self, params, by: Optional[str] = None) -> None:
-        """Checks, then the start runs in the background; returns at once."""
+    # -- the processing queue (0.0.60) --
+    def _queue_call(self, method: str, *args, **kw):
+        """QueueStore.<method>(...), never raising: the queue file is
+        bookkeeping, and a disk that will not take it must not cost a survey
+        or a map. None when there is no queue or the call failed."""
+        if self._queue is None:
+            return None
+        try:
+            return getattr(self._queue, method)(*args, **kw)
+        except (OSError, ValueError):
+            logger.exception("survey queue: %s%r failed", method, args)
+            return None
+
+    def _queue_params(self, sdir: Path) -> Dict[str, Any]:
+        """What a queued recording will be processed with: survey.json's
+        fields (QUEUE_PARAM_KEYS), as the survey asked."""
+        doc = _read_survey_json(sdir)
+        params = {k: doc[k] for k in QUEUE_PARAM_KEYS if k in doc}
+        params.setdefault("survey_id", Path(sdir).name)
+        return params
+
+    def _interrupt(self, survey_id: Optional[str], queued_too: bool = False):
+        """A restart found `survey_id` mid-processing: count it, and put
+        it back in line unless that was its second time (then it is
+        `failed`). Only for an entry the queue calls `processing`. Returns
+        the entry, or None when the queue does not own this run."""
+        if self._queue is None or not survey_id or not plain_survey_id(survey_id):
+            return None
+        entry = self._queue_call("read", survey_id)
+        if entry is None or entry.state not in (("processing", "queued") if queued_too else ("processing",)):
+            return None
+        entry = self._queue_call("interrupted", survey_id)
+        if entry is None:
+            return None
+        if entry.state != "failed":
+            self._queue_call("mark", survey_id, "queued")
+            entry.state = "queued"
+            if self._on_interrupted_run is not None:
+                try:
+                    self._on_interrupted_run(survey_id)
+                except Exception:  # noqa: BLE001 -- never stop the bridge starting
+                    logger.exception("survey: the interrupted-run hook failed")
+        else:
+            logger.error("survey %s: %s; it is marked failed", survey_id, entry.error)
+        return entry
+
+    def _requeue_orphans(self, skip: Optional[str]) -> None:
+        """Every other recording the queue still calls `processing`: none
+        can be, at bridge start, so each was interrupted."""
+        if self._queue is None:
+            return
+        try:
+            names = sorted(d.name for d in self._root.iterdir() if d.is_dir())
+        except OSError:
+            return
+        for name in names:
+            if name == skip or not plain_survey_id(name):
+                continue
+            entry = self._queue_call("read", name)
+            if entry is not None and entry.state == "processing":
+                logger.warning("survey %s: the queue says processing, but nothing is; counting it as "
+                               "interrupted", name)
+                self._interrupt(name)
+
+    async def _take_over(self, old_id: str) -> None:
+        """A new survey takes over the processing of `old_id` (spec 6.4):
+        its recording back in line first, then the run cancelled and waited
+        for -- the pipeline child (runner.py stops it on the way out) and the
+        rebuild's processes (stop_rebuild, then their node name and pids
+        gone) -- within the takeover's bound. Past it: REJECTED_SURVEY_BUSY,
+        the recording still queued. However this ends, the controller is left
+        not busy: on success the start that called it sets the new survey's
+        status, otherwise `idle` is published."""
+        old_dir = self._root / old_id
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._takeover_wait_s
+        # Nothing awaited before the cancel: the run must not finish (and
+        # mark itself processed) between "queued again" and its cancel.
+        self._queue_call("enqueue", old_id, self._queue_params(old_dir))
+        task, ok = self._task, False
+        # The cancelled run is no longer current: its late reports, its
+        # preview and its own `finally` leave the controller alone.
+        self._run_token = None
+        if self._run_preview is not None:
+            self._run_preview.orphaned = True
+            self._run_preview = None
+        try:
+            if task is not None and not task.done():
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - loop.time()))
+                if not done:
+                    raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                         f"the processing of survey {old_id!r} did not stop in "
+                                         f"{self._takeover_wait_s:g} s -- it is queued again; try again")
+            stop = getattr(self._pipeline, "stop_rebuild", None)
+            if stop is not None:
+                try:
+                    await asyncio.wait_for(stop(old_dir), max(0.1, deadline - loop.time()))
+                except asyncio.TimeoutError:
+                    pass
+                except Exception:  # noqa: BLE001 -- the check below decides
+                    logger.exception("survey: stopping the rebuild of %s failed", old_id)
+            look = getattr(self._pipeline, "rebuild_running", None)
+            while look is not None and await look(old_dir):
+                if loop.time() >= deadline:
+                    raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                         f"the processing of survey {old_id!r} did not stop: its rebuild "
+                                         f"still runs after {self._takeover_wait_s:g} s -- it is queued "
+                                         "again; try again")
+                await asyncio.sleep(self._poll_s)
+            ok = True
+        finally:
+            self._processing_dir = None
+            self._task = None
+            self._run_kind = None
+            if not ok:
+                # Refused, or start() itself was cancelled mid-wait: the old
+                # run (or its rebuild) may still be alive. Never look free
+                # while it is: the status stays `processing`, saying it is
+                # stopping, until _finish_unwinding sees it all gone.
+                self._set(state="processing", stage="Stopping the processing for a new survey",
+                          progress=None)
+                self._unwinding = asyncio.ensure_future(self._finish_unwinding(task, old_dir))
+        logger.info("survey %s: processing stopped and queued again, for a new survey", old_id)
+
+    async def _finish_unwinding(self, task: Optional[asyncio.Task], old_dir: Path) -> None:
+        """After a takeover that could not wait it out: wait for the
+        cancelled run, stop its rebuild again, and wait for the rebuild's
+        processes to be gone; then publish `idle` (the recording is already
+        queued). Never raises."""
+        me = asyncio.current_task()
+        try:
+            if task is not None and not task.done():
+                await asyncio.wait({task})
+            stop = getattr(self._pipeline, "stop_rebuild", None)
+            if stop is not None:
+                try:
+                    await stop(old_dir)
+                except Exception:  # noqa: BLE001
+                    logger.exception("survey: stopping the rebuild of %s failed", old_dir.name)
+            look = getattr(self._pipeline, "rebuild_running", None)
+            while look is not None:
+                try:
+                    if not await look(old_dir):
+                        break
+                except Exception:  # noqa: BLE001 -- a broken probe must not hold the robot for ever
+                    logger.exception("survey: looking for the rebuild of %s failed", old_dir.name)
+                    break
+                await asyncio.sleep(self._poll_s)
+        finally:
+            if self._unwinding is me or self._unwinding is None:
+                self._unwinding = None
+                self._forget()
+                self._status = self._schema.SurveyStatus(robot_id=self.robot_id, site_id=self.site_id,
+                                                         state="idle", updated_at=utc_now().isoformat())
+                self._publish()
+                logger.info("survey %s: the taken-over processing has stopped", old_dir.name)
+
+    async def process_queued(self, survey_id: str) -> None:
+        """Process a queued recording (the queue runner, or Process now):
+        the processing after Stop & save, with the params kept in its queue
+        entry (survey.json's where the entry has none). Returns once the run
+        has started; survey/status follows it with `from_queue` set, and the
+        entry ends `processed` (with the map) or `failed` (with why). A new
+        survey may take it over. Refused (SurveyRejected) while anything is
+        busy, without the pipeline, or when the recording is gone."""
         async with self._lock:
             if self.busy:
-                if params.survey_id == self._status.survey_id and self.state in ("starting", "recording"):
-                    return  # the same start again: it is already under way
                 raise SurveyRejected("REJECTED_SURVEY_BUSY",
-                                     f"survey {self._status.survey_id!r} is {self.state} -- stop it first")
+                                     f"survey {self._status.survey_id!r} is {self.state} -- try again "
+                                     "when it is done")
+            if self._pipeline is None:
+                raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
+                                     "the post-survey pipeline is not installed on this robot")
+            sdir = self.survey_dir(survey_id)
+            if not await asyncio.to_thread(has_recording, sdir):
+                raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                     f"the recording of survey {survey_id!r} is no longer on the robot, "
+                                     "so it cannot be processed")
+            doc = await asyncio.to_thread(_read_survey_json, sdir)
+            entry = self._queue_call("read", survey_id)
+            run = self._queued_params(survey_id, doc, getattr(entry, "params", None) or {}, sdir)
+            self._params = run
+            self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
+            self._stop_requested = None
+            self._started_mono = None
+            self._run_kind = "queue"
+            started_at = doc.get("started_at") if isinstance(doc.get("started_at"), str) else None
+            extra = {"from_queue": True} if self._queue_fields else {}
+            self._status = self._schema.SurveyStatus(
+                robot_id=self.robot_id, site_id=self.site_id, state="processing",
+                survey_id=run.survey_id, name=run.name, cameras=run.cameras, started_at=started_at,
+                stage="Preparing the map", progress=0.0, updated_at=utc_now().isoformat(), **extra)
+            # The entry says processing before survey-active.json names this
+            # run, so a power cut anywhere from here on counts (spec 6.4).
+            self._queue_call("mark", survey_id, "processing")
+            self._remember()
+            self._publish()
+            logger.info("survey %s: processing from the queue", survey_id)
+            self._task = asyncio.ensure_future(self._process(sdir, run))
+
+    def _queued_params(self, survey_id: str, doc: dict, kept: dict, sdir: Path):
+        """The StartSurveyParams a queued run hands the pipeline: survey.json's
+        fields, then the queue entry's over them, only those this shared/
+        knows. REJECTED_INVALID_PARAMS if they will not make params."""
+        fields = self._schema.StartSurveyParams.model_fields
+        merged = {**{k: doc[k] for k in QUEUE_PARAM_KEYS if k in doc}, **(kept or {})}
+        values = {k: v for k, v in merged.items() if k in fields and v is not None}
+        values["survey_id"] = survey_id
+        name = values.get("name")
+        values["name"] = (name if isinstance(name, str) and name.strip() else sdir.name)[:80]
+        try:
+            return self._schema.StartSurveyParams(**values)
+        except Exception as exc:  # noqa: BLE001 -- pydantic's ValidationError
+            raise SurveyRejected("REJECTED_INVALID_PARAMS",
+                                 f"the queued params of survey {survey_id!r} are not valid: {exc}") from None
+
+    # -- START_SURVEY --
+    async def start(self, params, by: Optional[str] = None) -> Optional[dict]:
+        """Checks, then the start runs in the background; returns once it is
+        under way: None, or {"took_over": "<survey id>"} when it took over a
+        processing run (0.0.60, spec 3.2 and 6.4) -- that recording is queued
+        again and its run fully stopped before this survey takes the lidar.
+        The new survey's own checks come first, so a refused start costs the
+        processing run nothing."""
+        async with self._lock:
+            took_over = None
+            if self.busy:
+                if params.survey_id == self._status.survey_id and self.state in ("starting", "recording"):
+                    return None  # the same start again: it is already under way
+                if self.unwinding:
+                    raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                         f"the processing of survey {self._status.survey_id!r} is still "
+                                         "stopping -- try again in a moment")
+                if not self.takeover_allowed():
+                    raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                         f"survey {self._status.survey_id!r} is {self.state} -- stop it first")
+                took_over = self._status.survey_id
             sdir = self.survey_dir(params.survey_id)
             if sdir.exists():
                 raise SurveyRejected("REJECTED_SURVEY_EXISTS",
@@ -1193,10 +1562,16 @@ class SurveyController:
             merge = bool(getattr(params, "merge", False))
             if merge:
                 self._check_merge_start(params)
+            if took_over is not None:
+                logger.info("survey %s: taking over the processing of %s for %s", params.survey_id,
+                            took_over, by or "unknown")
+                await self._take_over(took_over)
             self._merge_starting = merge
             self._seed = None
             self._seed_mount = None
             self._params = params
+            self._run_kind = None
+            self._stop_later = False
             self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
             self._stop_requested = None
             self._started_mono = None
@@ -1212,6 +1587,7 @@ class SurveyController:
             logger.info("survey %s (%s) starting for %s, cameras %s", params.survey_id, params.name,
                         by or "unknown", params.cameras)
             self._task = asyncio.ensure_future(self._start_flow())
+            return {"took_over": took_over} if took_over is not None else None
 
     def _check_merge_start(self, params) -> None:
         """A merge start's refusals before anything starts (spec section 2): the
@@ -1388,7 +1764,7 @@ class SurveyController:
                                   started=self._pause.engaged)
             return
         if self._stop_requested is not None:
-            self._task = asyncio.ensure_future(self._stop_flow(self._stop_requested))
+            self._task = asyncio.ensure_future(self._stop_flow(self._stop_requested, self._stop_later))
 
     async def _wait_for_lidar(self) -> None:
         deadline = self._clock() + self._yield_timeout_s
@@ -1447,14 +1823,16 @@ class SurveyController:
             logger.info("survey %s: %s requested by %s", active, "save" if params.save else "discard",
                         by or "unknown")
             self._stop_requested = bool(params.save)
+            # 0.0.60: Stop & save "later" leaves the recording queued.
+            self._stop_later = bool(params.save) and getattr(params, "process", "now") == "later"
             if self.state == "starting":
                 # The start flow sees it and ends without recording.
                 if self._task is not None and not self._task.done():
                     self._task.cancel()
                 return
-            self._task = asyncio.ensure_future(self._stop_flow(bool(params.save)))
+            self._task = asyncio.ensure_future(self._stop_flow(bool(params.save), self._stop_later))
 
-    async def _stop_flow(self, save: bool) -> None:
+    async def _stop_flow(self, save: bool, later: bool = False) -> None:
         params, stamp = self._params, self._stamp
         recorded = self._clock() - self._started_mono if self._started_mono is not None else 0.0
         self._set(state="saving", stage="Saving the map" if save else "Stopping the recording",
@@ -1486,6 +1864,28 @@ class SurveyController:
             self._set(state="failed", stage=None,
                       error=f"{problem} -- the recording is kept ({sdir})")
             return
+        if later and getattr(params, "merge", False):
+            # A survey added to a map (0.0.57) is never queued: the queue keeps
+            # only QUEUE_PARAM_KEYS, so later it would be processed as a plain
+            # new map. It is processed now, as before the queue.
+            logger.info("survey %s: added to a map, so processed now rather than later", params.survey_id)
+            later = False
+        if later and self._queue is not None:
+            # Saved, waiting to be processed (spec 6.3): `done` with no map and
+            # `queued` set; the queue runner processes it when the robot is idle.
+            entry = self._queue_call("enqueue", params.survey_id, self._queue_params(sdir))
+            if entry is not None:
+                self._forget()
+                extra = {"queued": True} if self._queue_fields else {}
+                self._set(state="done", stage=None, progress=None, map_id=None, **extra,
+                          **self._side(None))
+                logger.info("survey %s saved and queued for processing", params.survey_id)
+                return
+            logger.error("survey %s: the queue could not take it; processing it now", params.survey_id)
+        elif later:
+            logger.warning("survey %s: Stop & save later, but this bridge has no queue; processing now",
+                           params.survey_id)
+        self._run_kind = "after_stop"
         await self._process(sdir, params)
 
     async def _process(self, sdir: Path, params, rebuild: bool = False, reprocess: bool = False,
@@ -1504,6 +1904,15 @@ class SurveyController:
                       error=f"the map was saved but the post-survey pipeline is not installed on this robot "
                             f"-- the recording and the map are kept ({sdir})")
             return
+        # The queue's list stays truthful (0.0.60): a run after Stop & save is
+        # entered as it starts, and a queue run marked; REPROCESS_SURVEY and
+        # FIND_MOVING leave the queue alone. Before _remember, so a restart
+        # that finds this run finds its entry `processing` too.
+        queued_run = self._queue is not None and self._run_kind in TAKEOVER_RUN_KINDS
+        if queued_run:
+            if self._run_kind == "after_stop":
+                self._queue_call("enqueue", params.survey_id, self._queue_params(sdir))
+            self._queue_call("mark", params.survey_id, "processing")
         self._set(state="processing", stage="Preparing the map", progress=0.0,
                   **self._rebuild_cleared(), **self._side("robot"), **self._merge_fields(None))
         self._remember()
@@ -1512,19 +1921,27 @@ class SurveyController:
         # silently skip a hand-run CLI retry or a later run.
         _remove_skip_flag(sdir)
         self._processing_dir, self._moving_phase = sdir, "before"
+        token = object()
+        self._run_token = token
         watch = {}
         preview = None
         if self._rebuild_fields and _accepts(pipeline.process_survey, "rebuild_watch"):
             preview = RebuildPreview(self, self._rebuild_map_spawner,
                                      getattr(pipeline, "rebuild_domain_id", None))
             watch = {"rebuild_watch": preview}
+        self._run_preview = preview
+        # The survey's own rebuild switch (StartSurveyParams.rebuild, 0.0.60):
+        # passed only when said, to a pipeline that takes it.
+        switch = getattr(params, "rebuild", None)
+        if switch is not None and _accepts(pipeline.process_survey, "rebuild_enabled"):
+            watch["rebuild_enabled"] = bool(switch)
         handed = given if given is not None else params
         try:
             if reprocess:
-                result = await pipeline.process_survey(sdir, handed, self._reporter(),
+                result = await pipeline.process_survey(sdir, handed, self._reporter(token),
                                                        rebuild=rebuild, reprocess=True, **watch)
             else:
-                result = await pipeline.process_survey(sdir, handed, self._reporter(), **watch)
+                result = await pipeline.process_survey(sdir, handed, self._reporter(token), **watch)
         except Exception as exc:  # noqa: BLE001
             code, sentence = getattr(exc, "code", None), getattr(exc, "sentence", None)
             if isinstance(code, str) and code.startswith("REJECTED_") and isinstance(sentence, str):
@@ -1541,18 +1958,35 @@ class SurveyController:
             if refused:
                 self._refusal = (refused.group(1), refused.group(2))
         finally:
-            self._processing_dir = None
+            current = self._run_token is token
+            if current:
+                self._processing_dir = None
+                self._run_preview = None
             _remove_skip_flag(sdir)
             if preview is not None:
                 await preview.close()
+        if self._run_token is not token:
+            # Taken over, and it finished anyway rather than stopping: its
+            # recording is queued again and a newer survey owns the status.
+            logger.info("survey %s: a taken-over run ended; its result is not used", params.survey_id)
+            return
+        self._run_token = None
         self._forget()
+        # A REPROCESS_SURVEY that ends on a recording still waiting in the
+        # queue settles it, so the queue does not process it again.
+        settles_queue = (self._queue is not None and self._run_kind == "reprocess"
+                         and getattr(self._queue_call("read", params.survey_id), "state", None) == "queued")
         for warning in (getattr(result, "warnings", None) or []):
             logger.warning("survey %s: %s", params.survey_id, warning)
         if error or result is None or not getattr(result, "map_id", None):
-            self._set(state="failed", stage=None, progress=None,
-                      error=error or "the post-survey pipeline made no map",
+            why = error or "the post-survey pipeline made no map"
+            if queued_run or settles_queue:
+                self._queue_call("mark", params.survey_id, "failed", error=str(why)[:QUEUE_ERROR_MAX])
+            self._set(state="failed", stage=None, progress=None, error=why,
                       **self._rebuild_cleared(), **self._side(None))
             return
+        if queued_run or settles_queue:
+            self._queue_call("mark", params.survey_id, "processed", map_id=result.map_id)
         self._set(state="done", stage=None, progress=1.0, map_id=result.map_id,
                   moved_spots=getattr(result, "moved_spots", None),
                   **self._rebuild_cleared(), **self._side(None), **self._merge_fields(result))
@@ -1574,12 +2008,16 @@ class SurveyController:
         return {"merge_id": getattr(result, "merge_id", None) if result is not None else None,
                 "merge_note": note[:300] if isinstance(note, str) else None}
 
-    def _reporter(self) -> Callable[[str, float], None]:
-        """The pipeline's report(stage, progress): safe from any thread."""
+    def _reporter(self, token: Optional[object] = None) -> Callable[[str, float], None]:
+        """The pipeline's report(stage, progress): safe from any thread.
+        With `token` (a _process run), a report from a run that is no longer
+        current (taken over) is dropped."""
         loop = asyncio.get_running_loop()
 
         def apply(stage: str, progress: float) -> None:
             if self.state not in ("processing", "uploading"):
+                return
+            if token is not None and self._run_token is not token:
                 return
             try:
                 p = min(1.0, max(0.0, float(progress)))
@@ -1681,6 +2119,7 @@ class SurveyController:
                 pass
             self._params = None
             self._started_mono = None
+            self._run_kind = "find_moving"
             self._status = self._schema.SurveyStatus(
                 robot_id=self.robot_id, site_id=self.site_id, state="processing",
                 survey_id=params.survey_id, name=name, map_id=params.map_id,
@@ -1764,6 +2203,7 @@ class SurveyController:
             self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
             self._stop_requested = None
             self._started_mono = None
+            self._run_kind = "reprocess"
             started_at = doc.get("started_at") if isinstance(doc.get("started_at"), str) else None
             self._status = self._schema.SurveyStatus(
                 robot_id=self.robot_id, site_id=self.site_id, state="processing",
@@ -2118,10 +2558,29 @@ class SurveyController:
         recording is ended `failed` (its recording kept), a pipeline run is
         abandoned (`failed`); never raises."""
         try:
+            unwinding = self._unwinding
+            if unwinding is not None and not unwinding.done():
+                unwinding.cancel()
+                await asyncio.wait({unwinding}, timeout=STOP_TIMEOUT_S)
+            # A clean stop is a deploy or a reboot someone asked for, not a
+            # power cut: a run the queue owns goes back in line WITHOUT
+            # counting an interruption (only an unclean stop counts).
+            requeue = (self._status.survey_id
+                       if self._queue is not None and self._status.state in ("processing", "uploading")
+                       and self._run_kind in TAKEOVER_RUN_KINDS else None)
             task = self._task
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.wait({task}, timeout=STOP_TIMEOUT_S)
+            if requeue is not None and getattr(self._queue_call("read", requeue), "state", None) in (
+                    "processing", "queued"):
+                self._queue_call("mark", requeue, "queued")
+                self._forget()
+                self._status = self._schema.SurveyStatus(robot_id=self.robot_id, site_id=self.site_id,
+                                                         state="idle", updated_at=utc_now().isoformat())
+                self._publish()
+                logger.info("survey %s: the bridge is stopping; its processing is queued again", requeue)
+                return
             if self.lidar_held:
                 child, self._map_child = self._map_child, None
                 if child is not None:
@@ -2164,6 +2623,9 @@ class SurveyController:
             "floor_label": getattr(params, "floor_label", None),
             # 0.0.55: is the floor flat? "Process again" keeps it too.
             "floor_shape": getattr(params, "floor_shape", None),
+            # 0.0.60: the survey's own rebuild switch (None: the device's
+            # SURVEY_REBUILD), so a queued run later honours it too.
+            "rebuild": getattr(params, "rebuild", None),
             "robot_id": self.robot_id, "site_id": self.site_id,
             "stamp": self._stamp, "started_at": self._status.started_at,
         }

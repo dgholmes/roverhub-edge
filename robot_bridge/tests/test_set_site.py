@@ -363,6 +363,8 @@ def test_the_site_move_lock_never_holds_a_stop():
                       "FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT",
                       # Return home walks like NAV_GOTO (0.0.33).
                       "RETURN",
+                      # The survey queue (0.0.60).
+                      "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
                       # Changing floor reloads the map servers (0.0.45).
                       "SET_FLOOR",
                       # A connection mode switch restarts the bridge (0.0.49).

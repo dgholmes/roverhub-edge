@@ -233,8 +233,24 @@ def _when(survey: Path) -> float:
     return survey.stat().st_mtime
 
 
+# Written by the bridge's survey queue (robot_bridge/survey_queue.py). Read here
+# as plain JSON, because this package must not import robot_bridge.
+QUEUE_FILE = "pipeline/queue.json"
+QUEUE_HOLDING_STATES = ("queued", "processing")
+
+
+def _queued(survey: Path) -> bool:
+    """The survey waits to be processed or is being processed: its recording is
+    still needed. A missing or unreadable queue file holds nothing."""
+    try:
+        state = json.loads((survey / QUEUE_FILE).read_text(encoding="utf-8")).get("state")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return state in QUEUE_HOLDING_STATES
+
+
 def _held(survey: Path, now: float) -> bool:
-    if (survey / KEEP_FILE).exists():
+    if (survey / KEEP_FILE).exists() or _queued(survey):
         return True
     marker = survey / "pipeline" / RUNNING_FILE
     try:

@@ -581,6 +581,19 @@ class SurveyUpload:
 
 # ---- the uploader --------------------------------------------------------------------------
 
+def _waiting_to_process(survey: Path) -> bool:
+    """The survey is queued or processing in the survey queue (0.0.60,
+    pipeline/queue.json). Its copy waits until it is processed -- process
+    first, upload second (spec 6.4); the poke when processing ends copies
+    it. Read directly (no robot_bridge import); a missing or unreadable file
+    means not waiting, so it is copied as before."""
+    try:
+        raw = json.loads((Path(survey) / "pipeline" / "queue.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and raw.get("state") in ("queued", "processing")
+
+
 class RecordingUploader:
     """Copies every survey's recording to the server, in the background (module doc)."""
 
@@ -611,6 +624,14 @@ class RecordingUploader:
         self._wake = asyncio.Event()
         self._backoff = 0.0
         self.last_error: Optional[str] = None
+        self._uploading = 0
+
+    @property
+    def busy(self) -> bool:
+        """A recording is being hashed or copied right now (the survey queue
+        waits for the copy before it starts the next recording, spec 6.4).
+        False between files and while paused."""
+        return self._uploading > 0
 
     def poke(self) -> None:
         """Look again now (from the event loop's thread)."""
@@ -634,6 +655,8 @@ class RecordingUploader:
                         continue
                 except OSError:
                     pass
+                if _waiting_to_process(survey):
+                    continue
                 files = retention.copy_files(survey)
                 if files and not marker_matches_disk(survey, files):
                     out.append((retention._when(survey), survey))
@@ -682,6 +705,7 @@ class RecordingUploader:
         halt = threading.Event()
         watcher = asyncio.ensure_future(self._watch(survey, halt, stop))
         job = SurveyUpload(self.client, survey, self.robot_id, halt, self.rate_mbps)
+        self._uploading += 1
         try:
             result = await asyncio.to_thread(job.run)
         except Halted:
@@ -690,6 +714,7 @@ class RecordingUploader:
             halt.set()
             raise
         finally:
+            self._uploading -= 1
             halt.set()
             watcher.cancel()
         if result == "copied" and job.sent_bytes:

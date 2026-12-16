@@ -1195,3 +1195,22 @@ def test_rl_is_never_a_velocity_sequence_or_wheel_gait(make_config):
     wheel = safety.check("SET_GAIT", sdk_connected=True, battery_percent=80.0,
                          robot_type="wheel", gait="rl")
     assert seq.rejection_code == wheel.rejection_code == "REJECTED_GAIT_UNSUPPORTED"
+
+
+QUEUE_COMMANDS = ("PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE")
+
+
+@pytest.mark.parametrize("t", QUEUE_COMMANDS)
+def test_queue_commands_are_allowed_under_the_estop_latch(make_config, t):
+    """They move nothing (like SKIP_MOVING_SEARCH): from anyone, at any battery."""
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    safety.trigger_estop()
+    for battery in (None, 1.0):
+        assert safety.check(t, False, battery, initiated_by="someone-else").approved
+
+
+@pytest.mark.parametrize("t", QUEUE_COMMANDS)
+def test_queue_commands_are_refused_from_a_mission_program(make_config, t):
+    r = SafetyManager(make_config()).check(t, True, 80.0, initiated_by="mission:run-1")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
