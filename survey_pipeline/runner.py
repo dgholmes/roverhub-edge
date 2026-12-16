@@ -143,7 +143,7 @@ async def _run(job: dict, config: PipelineConfig, report: Optional[Report], log_
 
 
 def _clear_running(job: dict) -> None:
-    """A child stopped by a cancel (a new survey taking over, 0.0.57) is
+    """A child stopped by a cancel (a new survey taking over, 0.0.60) is
     SIGTERMed and never runs its own `with retention.Running` exit, so its
     pipeline/.running would hold the recording from retention for
     RUNNING_STALE_S (6 h). The child is gone by now: the marker is its, and
@@ -196,7 +196,7 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     (a rebuild.RebuildWatch, 0.0.53) hears the rebuild's attempts as they go:
     the bridge's preview map and numbers.
 
-    `rebuild_enabled` (0.0.57) is the survey's own switch,
+    `rebuild_enabled` (0.0.60) is the survey's own switch,
     StartSurveyParams.rebuild, kept in survey.json: False skips the rebuild
     for this run (a quick re-scan on the live map), True runs it even on a
     device with SURVEY_REBUILD=0 (a finished one is still reused), None
@@ -257,7 +257,7 @@ async def rebuild_running(survey_dir) -> bool:
     the FAST-LIO2 and anything started with it), or a pid in its
     pipeline/rebuild/pids.json still carrying its marker. The comm name
     cannot tell: a rebuild's FAST-LIO2 is `fastlio_mapping`, like a live
-    survey's. A new survey taking over a processing run (0.0.57) waits for
+    survey's. A new survey taking over a processing run (0.0.60) waits for
     this to be False. False where there is no /proc or /proc cannot be read; a
     broken rebuild module raises."""
     def look() -> bool:

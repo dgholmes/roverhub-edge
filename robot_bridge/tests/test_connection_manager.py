@@ -1070,7 +1070,7 @@ def test_broker_local_addr_is_none_when_not_connected(make_config):
 
 
 def test_registration_carries_survey_queue_auto_only_when_set(make_config):
-    """0.0.57: a bridge with a survey queue says whether it processes by
+    """0.0.60: a bridge with a survey queue says whether it processes by
     itself; one without (no survey controller) leaves the key out."""
     from shared.schemas.bridge_status import BridgeRegistration
 
@@ -1086,7 +1086,7 @@ def test_registration_carries_survey_queue_auto_only_when_set(make_config):
 
 
 def test_registration_carries_survey_queue_blocked_only_when_set(make_config):
-    """0.0.57: why the queue is waiting rides in the registration; None (not
+    """0.0.60: why the queue is waiting rides in the registration; None (not
     blocked, or no queue) leaves the key out."""
     from shared.schemas.bridge_status import BridgeRegistration
 

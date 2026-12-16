@@ -582,7 +582,7 @@ class SurveyUpload:
 # ---- the uploader --------------------------------------------------------------------------
 
 def _waiting_to_process(survey: Path) -> bool:
-    """The survey is queued or processing in the survey queue (0.0.57,
+    """The survey is queued or processing in the survey queue (0.0.60,
     pipeline/queue.json). Its copy waits until it is processed -- process
     first, upload second (spec 6.4); the poke when processing ends copies
     it. Read directly (no robot_bridge import); a missing or unreadable file

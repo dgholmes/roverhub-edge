@@ -519,7 +519,7 @@ class BridgeConfig:
     survey_min_free_gb: float = 2.0
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
-    # The processing queue (survey_queue.py, 0.0.57): whether waiting
+    # The processing queue (survey_queue.py, 0.0.60): whether waiting
     # recordings are processed by themselves (until SET_SURVEY_QUEUE says
     # otherwise -- that choice is kept in BRIDGE_STATE_DIR and wins), and how
     # long the robot must have been idle first, so processing does not start

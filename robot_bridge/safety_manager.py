@@ -115,7 +115,7 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Skipping the search for things that moved (0.0.29) is a person's call
     # about a map, like processing it again.
     "SKIP_MOVING_SEARCH",
-    # The survey processing queue (0.0.57): taking a recording first and
+    # The survey processing queue (0.0.60): taking a recording first and
     # switching auto-processing are a person's decisions about the robot's CPU.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
     # Changing which map the robot runs (0.0.29) restarts its nav stack: a
@@ -246,7 +246,7 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # which stops the device's search early. It starts nothing, so a map being
 # sent to the robot does not lock it out (not MAP_SYNC_LOCKED). Its refusal
 # (nothing processing) is the survey controller's.
-# PROCESS_SURVEY_NOW and SET_SURVEY_QUEUE (0.0.57) too: they start or allow the
+# PROCESS_SURVEY_NOW and SET_SURVEY_QUEUE (0.0.60) too: they start or allow the
 # device's own CPU work on a recording and move nothing. Their refusals (an
 # unknown id, a survey recording or processing) are the queue's.
 # SET_SITE (0.0.29) too: it writes the site choice and restarts the bridge,
@@ -356,7 +356,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
-    # The survey queue's two commands (0.0.57) move nothing.
+    # The survey queue's two commands (0.0.60) move nothing.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
     # Switching AI detection (0.0.31) is a file perception reads.
     "SET_DETECTION",
@@ -853,7 +853,7 @@ class SafetyManager:
         # from any operator like STOP_MISSION; the executor applies it to a
         # walking run only, never under the latch (the walk that applies it
         # meets this gate as the mission's own NAV_GOTO).
-        # PROCESS_SURVEY_NOW and SET_SURVEY_QUEUE too (0.0.57): they move
+        # PROCESS_SURVEY_NOW and SET_SURVEY_QUEUE too (0.0.60): they move
         # nothing, and the latch is no reason to refuse CPU work on a recording.
         if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL",
                             "STOP_SURVEY", "SKIP_MOVING_SEARCH", "SET_RUN_GAIT",

@@ -490,7 +490,7 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     assert "survey=survey," in src and "calibration=calibration," in src
     # restart cleanup before any command can arrive, and never leave the lidar held on the way out
     assert src.index("await survey.recover()") < src.index("connection.subscribe_commands(on_command_bytes)")
-    # the processing queue (survey_queue.py, 0.0.57): its runner exists before
+    # the processing queue (survey_queue.py, 0.0.60): its runner exists before
     # recover() (whose interrupted-run hook pauses auto through it), runs in
     # the gather, looks again when a run ends or the recordings change, and
     # its auto switch rides in the registration
@@ -560,7 +560,7 @@ def test_asyncio_is_used():  # keeps the import honest for the async tests above
     assert asyncio.iscoroutinefunction(FakeSurvey.start)
 
 
-# ---- the processing queue's commands (0.0.57) ---------------------------------------------
+# ---- the processing queue's commands (0.0.60) ---------------------------------------------
 
 class FakeQueue:
     def __init__(self):

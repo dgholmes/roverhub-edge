@@ -276,7 +276,7 @@ LOCALISED_OUTCOMES = frozenset({"confirmed", "corrected"})
 REPROCESS_SURVEY_BUDGET_S = float(getattr(_commands_schema, "REPROCESS_SURVEY_BUDGET_S", 3600.0))
 
 
-# START_SURVEY's wait beyond the cmd_timeout_s grace (0.0.57): a new survey
+# START_SURVEY's wait beyond the cmd_timeout_s grace (0.0.60): a new survey
 # may take over a queued recording's processing run, and the takeover waits up
 # to survey_controller.TAKEOVER_WAIT_S (30 s) for that run to be fully gone,
 # then the survey itself needs a few seconds to start. So the command's
@@ -375,7 +375,7 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
-    # The survey queue (0.0.57): taking a recording first is new work; the
+    # The survey queue (0.0.60): taking a recording first is new work; the
     # setting follows SET_SURVEY_KEEP.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
     "SET_LIDAR_MOUNT", "RETURN",
@@ -412,7 +412,7 @@ MISSION_RETURN_REFUSAL = "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
-UPDATE_SHARED_0_0_57 = "update the device's shared/ to 0.0.57 with update_edge.sh"
+UPDATE_SHARED_0_0_60 = "update the device's shared/ to 0.0.60 with update_edge.sh"
 
 # The Greet button and Greeter mode (0.0.36, greet.py / greeter.py). getattr
 # and a guarded import: a device whose shared/ is older still starts, and
@@ -1770,7 +1770,7 @@ class CommandSender:
             # recording (0.0.29) change the survey's files (recordings.py).
             # Skip for now (SKIP_MOVING_SEARCH, 0.0.29) acks at once: the
             # search stops on its own next poll. PROCESS_SURVEY_NOW and
-            # SET_SURVEY_QUEUE (0.0.57) are the processing queue's
+            # SET_SURVEY_QUEUE (0.0.60) are the processing queue's
             # (survey_queue.QueueRunner) and ack at once too.
             try:
                 await self._survey_command(command, params)
@@ -1831,7 +1831,7 @@ class CommandSender:
                     raise SdkExecutionError(
                         "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before "
                         "starting a survey")
-                # A takeover of a queued processing run (0.0.57) comes back as
+                # A takeover of a queued processing run (0.0.60) comes back as
                 # {"took_over": survey_id}: the ack says which one was cut.
                 took = await self._survey.start(start, by)
                 if isinstance(took, dict):
@@ -1851,7 +1851,7 @@ class CommandSender:
                                             f"{UPDATE_SHARED_0_0_29}")
                 command.result = await handler(_validated(model, params, ()), by)
             elif kind in ("PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE"):
-                # The processing queue (0.0.57). Results: {"queued_position",
+                # The processing queue (0.0.60). Results: {"queued_position",
                 # "started"} or {"auto"}. The runner is handed over late
                 # (main builds it after this sender), hence the callable.
                 now = kind == "PROCESS_SURVEY_NOW"
@@ -1859,8 +1859,8 @@ class CommandSender:
                 queue = self._survey_queue() if callable(self._survey_queue) else self._survey_queue
                 if model is None or queue is None:
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
-                                            "than the survey processing queue (schema 0.0.57) -- "
-                                            f"{UPDATE_SHARED_0_0_57}")
+                                            "than the survey processing queue (schema 0.0.60) -- "
+                                            f"{UPDATE_SHARED_0_0_60}")
                 valid = _validated(model, params, ())
                 command.result = (await queue.process_now(valid.survey_id) if now
                                   else queue.set_auto(valid.auto))

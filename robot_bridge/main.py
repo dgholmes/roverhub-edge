@@ -1295,7 +1295,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     survey_root = Path(config.survey_root) if config.survey_root else Path.home() / "surveys"
 
-    # The processing queue (survey_queue.py, 0.0.57, spec 6.4): one file per
+    # The processing queue (survey_queue.py, 0.0.60, spec 6.4): one file per
     # waiting recording under the survey root, and whether this bridge
     # processes them by itself (SURVEY_QUEUE_AUTO, then SET_SURVEY_QUEUE,
     # kept in BRIDGE_STATE_DIR). The runner needs the mission executor and

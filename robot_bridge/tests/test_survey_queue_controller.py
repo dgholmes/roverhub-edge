@@ -1,4 +1,4 @@
-"""survey_controller.py and the processing queue (schema 0.0.57, spec sections
+"""survey_controller.py and the processing queue (schema 0.0.60, spec sections
 3.2, 6.2 to 6.4): Stop & save "later", a new survey taking over a processing
 run, a bridge restart putting an interrupted run back in line, and the
 per-survey rebuild switch.

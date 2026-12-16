@@ -214,10 +214,10 @@ class ConnectionManager:
         self.network_source: Optional[Callable[[], Optional[dict]]] = None
         self.disk_free_gb: Optional[float] = None
         # Whether the survey queue processes waiting recordings by itself
-        # (0.0.57), set by main from survey_queue.QueueSetting. None: no
+        # (0.0.60), set by main from survey_queue.QueueSetting. None: no
         # queue on this bridge (no survey controller), "say nothing".
         self.survey_queue_auto: Optional[bool] = None
-        # Why the queue is waiting now (0.0.57, survey_queue.QueueRunner
+        # Why the queue is waiting now (0.0.60, survey_queue.QueueRunner
         # .blocked_reason: paused, surveying, mission, walking, battery, disk,
         # uploading). None: nothing blocks it, or no queue -- left out.
         self.survey_queue_blocked: Optional[str] = None
@@ -447,7 +447,7 @@ class ConnectionManager:
             "recordings": list(self.recordings),
             "disk_free_gb": self.disk_free_gb,
             # Whether waiting survey recordings are processed by themselves
-            # (0.0.57). Sent only when this bridge has a queue, so an older
+            # (0.0.60). Sent only when this bridge has a queue, so an older
             # backend whose registration model forbids extras never sees it.
             **({"survey_queue_auto": self.survey_queue_auto} if self.survey_queue_auto is not None else {}),
             **({"survey_queue_blocked": self.survey_queue_blocked} if self.survey_queue_blocked is not None else {}),

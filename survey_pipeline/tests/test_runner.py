@@ -86,7 +86,7 @@ def test_save_fastlio_map_waits_for_the_file(tmp_path):
                                      command=": > '{}'".format((tmp_path / "empty.pcd").as_posix())))
 
 
-# ---- the per-survey rebuild switch (0.0.57) ----------------------------------------
+# ---- the per-survey rebuild switch (0.0.60) ----------------------------------------
 
 def _no_child(monkeypatch):
     """The child's run replaced: these tests are about the rebuild before it."""

@@ -72,7 +72,7 @@ SKIP_MOVING_SEARCH ("Skip for now", while the stage is MOVING_STAGE): writes
   and a hand-run CLI retry is never skipped by a leftover. Allowed under
   the E-Stop latch, like STOP_SURVEY: it moves nothing.
 
-THE PROCESSING QUEUE (0.0.57, survey_queue.py; spec
+THE PROCESSING QUEUE (0.0.60, survey_queue.py; spec
 docs/superpowers/specs/2026-12-16-survey-processing-queue-design.md). The
 robot does at most one of: recording a survey, processing one.
   * STOP_SURVEY save with process "later": saving as above, then `done` with
@@ -220,7 +220,7 @@ REBUILD_LAG_ALLOWANCE_S = 5.0
 REBUILD_JUDGE_AFTER_S = 120.0
 REBUILD_STATS_STALE_S = 10.0
 REBUILD_RMW = "rmw_cyclonedds_cpp"
-# The processing queue (0.0.57, survey_queue.py). A new survey takes over a
+# The processing queue (0.0.60, survey_queue.py). A new survey takes over a
 # processing run only when it was started by Stop & save or by the queue:
 # REPROCESS_SURVEY (one-off params, an ack that waits for its end), its fetch
 # from the server and FIND_MOVING are someone asking for that run, and stay
@@ -286,7 +286,7 @@ class PipelineAdapter:
     async def process_survey(self, survey_dir, params, report, **again):
         """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords, the
         rebuild's `rebuild_watch`, and the survey's own rebuild switch
-        `rebuild_enabled` (0.0.57) (survey_pipeline.runner.process_survey)."""
+        `rebuild_enabled` (0.0.60) (survey_pipeline.runner.process_survey)."""
         return await self._module.process_survey(survey_dir, params, report, config=self._config, **again)
 
     @property
@@ -776,7 +776,7 @@ class RebuildPreview:
         # (poses, seconds played) when the first pose was heard.
         self._anchor: Optional[tuple] = None
         # Set when a new survey took over the run this preview belongs to
-        # (0.0.57): whatever the dying run still hears is not shown.
+        # (0.0.60): whatever the dying run still hears is not shown.
         self.orphaned = False
 
     # -- RebuildWatch --
@@ -979,7 +979,7 @@ class SurveyController:
         self._map_child: Optional[MapChild] = None
         self._map_seq = 0
         self._stop_requested: Optional[bool] = None  # None, or save?
-        self._stop_later = False  # with save: leave it queued (0.0.57)?
+        self._stop_later = False  # with save: leave it queued (0.0.60)?
         # Called with the survey id once a survey is recording: the robot is
         # about to be driven with nothing localising it, so main clears the
         # saved position (pose_memory.invalidate). Never allowed to fail it.
@@ -993,7 +993,7 @@ class SurveyController:
         fields = getattr(schema.SurveyStatus, "model_fields", {})
         self._rebuild_fields = "rebuild" in fields and hasattr(schema, "SurveyRebuild")
         self._side_field = "stage_side" in fields
-        # The processing queue (0.0.57): survey_queue.QueueStore, or None (no
+        # The processing queue (0.0.60): survey_queue.QueueStore, or None (no
         # queue: Stop & save "later" processes at once, and nothing is taken
         # over). Called only from the event loop's thread -- it is not locked.
         self._queue = queue
@@ -1129,7 +1129,7 @@ class SurveyController:
             "survey_dir": str(self._root / params.survey_id),
             "state": self._status.state, "cameras": params.cameras,
             "started_at": self._status.started_at,
-            # 0.0.57: a restart re-queues an interrupted run only when it was
+            # 0.0.60: a restart re-queues an interrupted run only when it was
             # one the queue owns (after Stop & save, or the queue's own).
             "run_kind": self._run_kind if self._status.state in ("processing", "uploading") else None,
         }
@@ -1151,7 +1151,7 @@ class SurveyController:
         left is ended -- recorders stopped, recording kept, pause removed,
         `failed` published. With none, the idle status is published once.
 
-        With the processing queue (0.0.57, spec 6.4): a run after Stop & save
+        With the processing queue (0.0.60, spec 6.4): a run after Stop & save
         or from the queue that the restart interrupted goes back in line
         instead (`queued`, one more `interrupted` in queue.json), the
         on_interrupted_run hook hears its id, and the status is `idle`. Its
@@ -1224,7 +1224,7 @@ class SurveyController:
         self._hold_detection(release=True)
         self._publish()
 
-    # -- the processing queue (0.0.57) --
+    # -- the processing queue (0.0.60) --
     def _queue_call(self, method: str, *args, **kw):
         """QueueStore.<method>(...), never raising: the queue file is
         bookkeeping, and a disk that will not take it must not cost a survey
@@ -1445,7 +1445,7 @@ class SurveyController:
     async def start(self, params, by: Optional[str] = None) -> Optional[dict]:
         """Checks, then the start runs in the background; returns once it is
         under way: None, or {"took_over": "<survey id>"} when it took over a
-        processing run (0.0.57, spec 3.2 and 6.4) -- that recording is queued
+        processing run (0.0.60, spec 3.2 and 6.4) -- that recording is queued
         again and its run fully stopped before this survey takes the lidar.
         The new survey's own checks come first, so a refused start costs the
         processing run nothing."""
@@ -1588,7 +1588,7 @@ class SurveyController:
             logger.info("survey %s: %s requested by %s", active, "save" if params.save else "discard",
                         by or "unknown")
             self._stop_requested = bool(params.save)
-            # 0.0.57: Stop & save "later" leaves the recording queued.
+            # 0.0.60: Stop & save "later" leaves the recording queued.
             self._stop_later = bool(params.save) and getattr(params, "process", "now") == "later"
             if self.state == "starting":
                 # The start flow sees it and ends without recording.
@@ -1657,7 +1657,7 @@ class SurveyController:
                       error=f"the map was saved but the post-survey pipeline is not installed on this robot "
                             f"-- the recording and the map are kept ({sdir})")
             return
-        # The queue's list stays truthful (0.0.57): a run after Stop & save is
+        # The queue's list stays truthful (0.0.60): a run after Stop & save is
         # entered as it starts, and a queue run marked; REPROCESS_SURVEY and
         # FIND_MOVING leave the queue alone. Before _remember, so a restart
         # that finds this run finds its entry `processing` too.
@@ -1683,7 +1683,7 @@ class SurveyController:
                                      getattr(pipeline, "rebuild_domain_id", None))
             watch = {"rebuild_watch": preview}
         self._run_preview = preview
-        # The survey's own rebuild switch (StartSurveyParams.rebuild, 0.0.57):
+        # The survey's own rebuild switch (StartSurveyParams.rebuild, 0.0.60):
         # passed only when said, to a pipeline that takes it.
         switch = getattr(params, "rebuild", None)
         if switch is not None and _accepts(pipeline.process_survey, "rebuild_enabled"):
@@ -2301,7 +2301,7 @@ class SurveyController:
             "floor_label": getattr(params, "floor_label", None),
             # 0.0.55: is the floor flat? "Process again" keeps it too.
             "floor_shape": getattr(params, "floor_shape", None),
-            # 0.0.57: the survey's own rebuild switch (None: the device's
+            # 0.0.60: the survey's own rebuild switch (None: the device's
             # SURVEY_REBUILD), so a queued run later honours it too.
             "rebuild": getattr(params, "rebuild", None),
             "robot_id": self.robot_id, "site_id": self.site_id,
