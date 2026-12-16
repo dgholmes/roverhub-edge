@@ -44,7 +44,9 @@ async def recording_merge(r):
 async def test_process_later_processes_a_merge_now_and_queues_nothing(mrig):
     r = mrig()
     await recording_merge(r)
-    await r.c.stop(schema.StopSurveyParams(survey_id="sv-m", save=True, process="later"))
+    # The ack says so (I2): the "later" became now, and why.
+    result = await r.c.stop(schema.StopSurveyParams(survey_id="sv-m", save=True, process="later"))
+    assert result["processing"] == "now" and "added to a map" in result["why"]
     await settle(r.c, "done")
     assert len(r.pipeline.calls) == 1
     assert r.c.status.queued is not True
@@ -81,3 +83,16 @@ async def test_process_queued_refuses_a_merge_and_fails_its_entry(mrig):
     assert r.queue.read("sv-m").state == "failed"
     assert len(r.pipeline.calls) == calls
     assert r.c.state == "done"
+
+
+async def test_a_merge_survey_says_merge_while_recording_and_never_offers_a_takeover(mrig):
+    r = mrig()
+    await recording_merge(r)
+    recording = [st for st in r.published if st.state == "recording"]
+    assert recording and recording[-1].merge is True
+    r.pipeline.release.clear()
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-m", save=True))
+    await settle(r.c, "processing")
+    assert r.published[-1].merge is False and r.published[-1].can_take_over is False
+    r.pipeline.release.set()
+    await settle(r.c, "done")

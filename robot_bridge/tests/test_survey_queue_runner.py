@@ -248,7 +248,8 @@ async def test_interrupted_run_pauses_auto_with_a_reason(tmp_path):
     rig.runner.on_interrupted_run("a")
     assert rig.setting.auto is False
     assert rig.setting.paused_reason == "restart"
-    assert rig.runner.blocked_reason == "paused"
+    # The console says why (spec 6): a restart, not the operator.
+    assert rig.runner.blocked_reason == "restarted"
     assert rig.changes > before
     await rig.at(500.0)
     assert rig.controller.started == []
@@ -259,6 +260,44 @@ async def test_set_auto_true_clears_the_reason(tmp_path):
     rig.runner.on_interrupted_run("a")
     rig.runner.set_auto(True)
     assert rig.setting.auto is True and rig.setting.paused_reason is None
+    assert rig.runner.blocked_reason is None
+
+
+async def test_restarted_survives_ticks_and_a_new_runner_and_pause_by_operator_says_paused(tmp_path):
+    rig = Rig(tmp_path)
+    _recording(rig.root, rig.store, "a")
+    rig.runner.on_interrupted_run("a")
+    await rig.at(10.0)
+    assert rig.runner.blocked_reason == "restarted"
+    # The next bridge start (a new runner) still says why.
+    assert rig.make_runner().blocked_reason == "restarted"
+    rig.runner.set_auto(True)
+    rig.runner.set_auto(False)
+    assert rig.runner.blocked_reason == "paused"
+    await rig.at(20.0)
+    assert rig.runner.blocked_reason == "paused"
+
+
+async def test_note_activity_restarts_the_idle_wait(tmp_path):
+    rig = Rig(tmp_path)
+    _recording(rig.root, rig.store, "a")
+    await rig.at(0.0)
+    rig.clock.t = 100.0
+    rig.runner.note_activity()   # the operator drove at t=100
+    await rig.at(200.0)
+    assert rig.controller.started == []
+    await rig.at(220.0)
+    assert rig.controller.started == ["a"]
+
+
+async def test_note_activity_does_not_delay_a_pending_process_now(tmp_path):
+    rig = Rig(tmp_path, blocker="mission")
+    _recording(rig.root, rig.store, "a")
+    assert (await rig.runner.process_now("a"))["started"] is False
+    rig.blocker = None
+    rig.runner.note_activity()
+    await rig.at(1.0)
+    assert rig.controller.started == ["a"]
 
 
 async def test_its_own_run_is_not_surveying(tmp_path):
@@ -334,11 +373,11 @@ def _blockers(tmp_path, **kw):
     import main
 
     store = QueueStore(tmp_path)
-    state = {"run": False, "walk": False, "battery": 80.0, "upload": False, "free": 100.0}
+    state = {"run": False, "walk": False, "battery": 80.0, "free": 100.0}
     state.update(kw.pop("state", {}))
     fn = main.make_survey_queue_blockers(
         active_run=lambda: state["run"], walking=lambda: state["walk"], battery=lambda: state["battery"],
-        min_battery_pct=kw.pop("min_battery_pct", 15.0), uploading=lambda: state["upload"], store=store,
+        min_battery_pct=kw.pop("min_battery_pct", 15.0), store=store,
         min_free_gb=2.0, disk_free=lambda _p: state["free"])
     return fn, state, store
 
@@ -348,8 +387,6 @@ def test_main_blockers_in_order_with_battery_last(tmp_path):
     assert fn() is None
     state["battery"] = None
     assert fn() == "battery"
-    state["upload"] = True
-    assert fn() == "uploading"
     state["walk"] = True
     assert fn() == "walking"
     state["run"] = True
@@ -408,19 +445,19 @@ async def test_a_process_now_the_controller_cannot_start_is_not_retried(tmp_path
     assert rig.store.read("a").state == "queued"
 
 
-async def test_process_now_ignores_a_copy_in_progress_but_auto_waits_for_it(tmp_path):
-    rig = Rig(tmp_path, blocker="uploading")
-    _recording(rig.root, rig.store, "a")
-    _recording(rig.root, rig.store, "b")
-    await rig.at(0.0)
-    await rig.at(500.0)
-    assert rig.controller.started == []
-    assert rig.runner.blocked_reason == "uploading"
-    assert (await rig.runner.process_now("b"))["started"] is True
-    assert rig.controller.started == ["b"]
+def test_main_blockers_never_wait_for_a_copy(tmp_path):
+    """I1: an upload backlog must not starve the queue. make_survey_queue_blockers
+    takes no uploading callable, and Process now ignores only the battery."""
+    import inspect
+
+    import main
+    from survey_queue import PROCESS_NOW_IGNORES
+
+    assert "uploading" not in inspect.signature(main.make_survey_queue_blockers).parameters
+    assert PROCESS_NOW_IGNORES == ("battery",)
 
 
-async def test_a_pending_process_now_starts_through_a_copy_when_the_run_ends(tmp_path):
+async def test_a_pending_process_now_starts_when_the_run_ends(tmp_path):
     rig = Rig(tmp_path)
     _recording(rig.root, rig.store, "a")
     _recording(rig.root, rig.store, "b")
@@ -428,8 +465,6 @@ async def test_a_pending_process_now_starts_through_a_copy_when_the_run_ends(tmp
     await rig.at(120.0)
     assert await rig.runner.process_now("b") == {"queued_position": 1, "started": False}
     rig.controller.finish()
-    # A's copy starts as its processing ends: the Process now does not wait.
-    rig.blocker = "uploading"
     await rig.at(121.0)
     assert rig.controller.started == ["a", "b"]
 
@@ -442,3 +477,40 @@ async def test_process_now_still_waits_for_disk_and_mission(tmp_path):
         assert rig.runner.blocked_reason == reason
         await rig.at(10.0)
         assert rig.controller.started == []
+
+
+# ---- main's command hook (I4) and the restart word -----------------------------------------
+
+def test_every_command_but_the_queues_own_is_activity():
+    import main
+
+    for kind in ("DRIVE", "SET_STATE", "START_SURVEY", "NAV_GOTO", "ESTOP"):
+        assert main.survey_queue_activity(kind) is True
+    assert main.survey_queue_activity("PROCESS_SURVEY_NOW") is False
+    assert main.survey_queue_activity("SET_SURVEY_QUEUE") is False
+
+
+def test_main_calls_note_activity_from_the_command_path():
+    """on_command_bytes runs on paho's thread: the runner is reached through
+    call_soon_threadsafe, next to idle.record_command()."""
+    import inspect
+
+    import main
+
+    src = inspect.getsource(main)
+    hook = src.index("idle.record_command()")
+    assert "survey_queue[0].note_activity" in src[hook:hook + 900]
+    assert "call_soon_threadsafe(survey_queue[0].note_activity)" in src
+
+
+def test_restarted_falls_back_to_paused_on_an_older_shared(monkeypatch):
+    import typing
+
+    import main
+
+    assert main.survey_queue_block_word("restarted") == "restarted"
+    assert main.survey_queue_block_word("mission") == "mission"
+    assert main.survey_queue_block_word(None) is None
+    real = typing.get_args
+    monkeypatch.setattr(typing, "get_args", lambda t: tuple(a for a in real(t) if a != "restarted"))
+    assert main.survey_queue_block_word("restarted") == "paused"

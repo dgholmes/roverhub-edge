@@ -55,6 +55,22 @@ RECORDING_UPLOAD_MBPS (megabits a second, 0 = no cap) spaces the chunks out.
 RECORDING_UPLOAD=false turns the uploader off (nothing is copied, so
 retention never frees a recording).
 
+NEVER OVER LTE (2026-12-17, the operator's call): a recording is gigabytes,
+and the robot's LTE plan is not for that. main's `paused` also holds while
+the device's uplink (network_status, NetworkReport.in_use) is anything but
+wifi or wired -- lte, hotspot and unknown all wait (UplinkGate) -- so a file
+going up stops between chunks when the robot moves onto LTE and goes on from
+the server's `received` once WiFi is back. RECORDING_UPLOAD_OVER_LTE=true
+allows every uplink. The wait is logged once per change (the registration
+carries no upload status to put it in).
+
+THE SURVEY QUEUE (0.0.60): while automatic processing is on, a recording
+that is queued waits for its processing -- process first, upload second
+(spec 6.4); the poke when processing ends copies it. While auto is off (the
+operator paused it, or a restart did) a queued recording may wait a long
+time, so it is copied then, as a backup. A recording being processed is
+never copied.
+
 Every disk read and every HTTP call runs in a worker thread; the event loop
 only decides when.
 
@@ -581,17 +597,75 @@ class SurveyUpload:
 
 # ---- the uploader --------------------------------------------------------------------------
 
-def _waiting_to_process(survey: Path) -> bool:
-    """The survey is queued or processing in the survey queue (0.0.60,
-    pipeline/queue.json). Its copy waits until it is processed -- process
-    first, upload second (spec 6.4); the poke when processing ends copies
-    it. Read directly (no robot_bridge import); a missing or unreadable file
-    means not waiting, so it is copied as before."""
+def _waiting_to_process(survey: Path, queue_auto: bool = True) -> bool:
+    """The survey's copy waits for the survey queue (0.0.60,
+    pipeline/queue.json): always while it is `processing`, and while it is
+    `queued` only when automatic processing is on (`queue_auto`) -- process
+    first, upload second (spec 6.4). With auto off a queued recording may
+    wait for days, so it is copied meanwhile. Read directly (no robot_bridge
+    import); a missing or unreadable file means not waiting, so it is copied
+    as before."""
     try:
         raw = json.loads((Path(survey) / "pipeline" / "queue.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(raw, dict) and raw.get("state") in ("queued", "processing")
+    if not isinstance(raw, dict):
+        return False
+    state = raw.get("state")
+    return state == "processing" or (state == "queued" and queue_auto)
+
+
+# The uplinks a recording is copied over (NetworkReport.in_use). Anything
+# else -- lte, hotspot, unknown -- waits unless RECORDING_UPLOAD_OVER_LTE.
+COPY_UPLINKS = ("wifi", "wired")
+
+
+def uplink_wait_reason(report: Optional[dict], over_lte: bool = False) -> Optional[str]:
+    """Why a copy must wait for the uplink, in plain words, or None when it
+    may go: the uplink is wifi or wired, or `over_lte` allows any. No report
+    yet (the first network read has not finished) counts as unknown."""
+    if over_lte:
+        return None
+    kind = report.get("in_use") if isinstance(report, dict) else None
+    if kind in COPY_UPLINKS:
+        return None
+    if kind == "lte":
+        return "the robot is on LTE"
+    if kind == "hotspot":
+        return "the robot is on a hotspot"
+    return "the robot's uplink is unknown"
+
+
+class UplinkGate:
+    """`blocked()` is True while recordings must not be copied over this
+    uplink (uplink_wait_reason). Logs the reason once per change -- the wait
+    is never silent -- and `reason` keeps it for anyone who asks. Called
+    from the event loop and from the uploader's worker threads; it only
+    reads the cached report."""
+
+    def __init__(self, report: Callable[[], Optional[dict]], over_lte: bool = False) -> None:
+        self._report = report
+        self.over_lte = bool(over_lte)
+        self.reason: Optional[str] = None
+        self._said: Optional[str] = None
+        self._lock = threading.Lock()
+
+    def blocked(self) -> bool:
+        try:
+            report = self._report()
+        except Exception:  # noqa: BLE001 -- an unreadable report is unknown
+            report = None
+        reason = uplink_wait_reason(report, self.over_lte)
+        with self._lock:
+            self.reason = reason
+            if reason != self._said:
+                self._said = reason
+                if reason is None:
+                    logger.info("recording upload: the uplink allows copying again")
+                else:
+                    logger.info("recording upload: waiting -- %s; recordings are copied only over WiFi "
+                                "or wired (RECORDING_UPLOAD_OVER_LTE=true allows any uplink)", reason)
+        return reason is not None
 
 
 class RecordingUploader:
@@ -604,8 +678,12 @@ class RecordingUploader:
                  backoff_max_s: float = BACKOFF_MAX_S, pause_poll_s: float = PAUSE_POLL_S,
                  on_copied: Optional[Callable[[str], None]] = None,
                  skip_survey_s: float = SKIP_SURVEY_S, disk_full_backoff_s: float = DISK_FULL_BACKOFF_S,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 queue_auto: Callable[[], bool] = lambda: True) -> None:
         self.root = Path(root)
+        # Is the survey queue processing by itself (QueueSetting.auto)? Read
+        # in a worker thread on every pass; any error reads as on (the default).
+        self.queue_auto = queue_auto
         self.client = client
         self.robot_id = robot_id
         self.paused = paused
@@ -628,10 +706,16 @@ class RecordingUploader:
 
     @property
     def busy(self) -> bool:
-        """A recording is being hashed or copied right now (the survey queue
-        waits for the copy before it starts the next recording, spec 6.4).
-        False between files and while paused."""
+        """A recording is being hashed or copied right now. False between
+        files and while paused. (The survey queue does not wait for it: the
+        copy pauses itself while a run goes.)"""
         return self._uploading > 0
+
+    def _queue_auto(self) -> bool:
+        try:
+            return bool(self.queue_auto())
+        except Exception:  # noqa: BLE001 -- a missing or broken setting means the default, on
+            return True
 
     def poke(self) -> None:
         """Look again now (from the event loop's thread)."""
@@ -644,6 +728,7 @@ class RecordingUploader:
         if not self.root.is_dir():
             return []
         now = time.time()
+        auto = self._queue_auto()
         out = []
         for survey in self.root.iterdir():
             try:
@@ -655,7 +740,7 @@ class RecordingUploader:
                         continue
                 except OSError:
                     pass
-                if _waiting_to_process(survey):
+                if _waiting_to_process(survey, auto):
                     continue
                 files = retention.copy_files(survey)
                 if files and not marker_matches_disk(survey, files):
@@ -922,7 +1007,8 @@ class RecordingFetcher:
 
 
 def build_recording_upload(config, survey_root: Path, paused: Callable[[], bool],
-                           active: Callable[[], Optional[str]]):
+                           active: Callable[[], Optional[str]],
+                           queue_auto: Callable[[], bool] = lambda: True):
     """(uploader or None, fetcher) for this bridge. The fetcher exists even
     with RECORDING_UPLOAD off: fetching back is the operator asking."""
     client = RecordingClient(config.cloud_api_url, config.cloud_api_key)
@@ -932,10 +1018,12 @@ def build_recording_upload(config, survey_root: Path, paused: Callable[[], bool]
                        "so retention will never free one")
         return None, fetcher
     uploader = RecordingUploader(Path(survey_root), client, config.robot_id, paused, active,
-                                 rate_mbps=getattr(config, "recording_upload_mbps", 0.0))
+                                 rate_mbps=getattr(config, "recording_upload_mbps", 0.0),
+                                 queue_auto=queue_auto)
     return uploader, fetcher
 
 
 __all__ = ["CHUNK_BYTES", "FETCH_DIR", "HttpError", "RecordingClient", "RecordingError", "RecordingFetcher",
-           "RecordingUploader", "SurveyUpload", "Unreachable", "build_recording_upload", "bytes_to_fetch",
+           "RecordingUploader", "SurveyUpload", "Unreachable", "UplinkGate", "build_recording_upload",
+           "bytes_to_fetch", "uplink_wait_reason",
            "fetch_recording", "file_hashes", "server_confirms", "urllib_transport", "write_marker"]

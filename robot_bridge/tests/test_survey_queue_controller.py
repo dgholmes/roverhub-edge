@@ -548,12 +548,143 @@ async def test_a_failed_reprocess_fails_a_queued_recording(qrig):
     assert entry.state == "failed" and "grid failed" in entry.error
 
 
-async def test_a_reprocess_leaves_a_processed_recording_alone(qrig):
+async def test_a_successful_reprocess_settles_a_processed_recording_with_the_new_map(qrig):
+    """I3: Process again on a processed recording makes the list say the new map."""
     r = qrig()
     await r.c.start(start_params())
     await settle(r.c, "recording")
     await r.c.stop(stop_params("sv-1"))
     await settle(r.c, "done")
+    assert r.queue.read("sv-1").map_id == "map-draft-1"
     r.pipeline.result = type("R", (), {"map_id": "map-2", "moved_spots": 1, "error": None})()
     await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
-    assert r.queue.read("sv-1").map_id == "map-draft-1"
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-2"
+
+
+async def test_a_successful_reprocess_settles_a_failed_recording(qrig):
+    """I3: the failed row Process again fixed no longer shows as failed."""
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    r.queue.mark("sv-1", "failed", error="processing was interrupted twice by a restart")
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-draft-1" and entry.error is None
+
+
+async def test_a_failed_reprocess_leaves_a_processed_recording_processed(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    r.pipeline.result = type("R", (), {"map_id": None, "moved_spots": None, "error": "the grid failed"})()
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-draft-1"
+
+
+async def test_a_failed_reprocess_of_a_failed_recording_keeps_it_failed_with_the_new_reason(qrig):
+    r = qrig(pipeline=QueuePipeline(error="the grid failed"))
+    await recorded_and_stopped_later(r, "sv-1")
+    r.queue.mark("sv-1", "failed", error="old reason")
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    entry = r.queue.read("sv-1")
+    assert entry.state == "failed" and "grid failed" in entry.error
+
+
+async def test_a_reprocess_of_a_recording_with_no_entry_makes_none(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    (r.root / "sv-1" / "pipeline" / "queue.json").unlink()
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    assert r.queue.read("sv-1") is None
+
+
+# ---- what the bridge will accept (I2) -----------------------------------------------------
+
+async def test_every_status_says_whether_a_takeover_is_accepted(qrig):
+    r = qrig()
+    await r.c.start(start_params(survey_id="sv-1"))
+    await settle(r.c, "recording")
+    assert r.published[-1].can_take_over is False and r.published[-1].merge is False
+    r.pipeline.release.clear()
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "processing")
+    while not r.pipeline.processes:
+        await asyncio.sleep(0.005)
+    processing = [s for s in r.published if s.state == "processing"]
+    assert processing and processing[-1].can_take_over is True
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+    assert r.published[-1].can_take_over is False
+
+
+async def test_a_reprocess_status_offers_no_takeover(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    r.pipeline.release.clear()
+    task = asyncio.ensure_future(r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1")))
+    await settle(r.c, "processing")
+    assert r.published[-1].can_take_over is False
+    r.pipeline.release.set()
+    await task
+
+
+async def test_stop_later_without_a_queue_says_it_processes_now(tmp_path):
+    base = tsc.rig.__wrapped__(tmp_path)
+    r = base(runner=FakeRunner(), pipeline=QueuePipeline())
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    result = await r.c.stop(stop_params("sv-1", process="later"))
+    assert result["processing"] == "now" and "no processing queue" in result["why"]
+    await settle(r.c, "done")
+
+
+async def test_stop_later_with_a_queue_returns_nothing(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    assert await r.c.stop(stop_params("sv-1", process="later")) is None
+    await settle(r.c, "done")
+
+
+# ---- M4: a takeover whose enqueue fails is refused -----------------------------------------
+
+async def test_a_takeover_that_cannot_requeue_is_refused_and_the_run_goes_on(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-old")
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    r.queue.enqueue = broken
+    with pytest.raises(sc.SurveyRejected) as refused:
+        await r.c.start(start_params(survey_id="sv-new"))
+    assert refused.value.code == "REJECTED_SURVEY_BUSY"
+    assert r.pipeline.cancelled == [] and r.pipeline.processes == ["sv-old"]
+    assert r.c.state == "processing" and r.c.status.survey_id == "sv-old"
+    assert not r.c.unwinding
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+    assert r.queue.read("sv-old").state == "processed"
+
+
+# ---- M5: a wrong queue.json never stops the bridge starting --------------------------------
+
+async def test_restart_with_a_wrong_typed_queue_file_still_recovers(qrig):
+    r = qrig()
+    _interrupted_record(r)
+    path = r.root / "sv-1" / "pipeline" / "queue.json"
+    raw = json.loads(path.read_text())
+    raw["interrupted"] = "1"
+    path.write_text(json.dumps(raw))
+    await r.c.recover()   # must not raise
+    assert r.c.state in ("failed", "idle")
+    assert r.queue.read("sv-1") is None

@@ -611,6 +611,9 @@ class BridgeConfig:
     recording_upload: bool = True
     # Upload cap in megabits a second; 0 = none.
     recording_upload_mbps: float = 0.0
+    # Copy recordings over LTE, a hotspot or an unknown uplink too
+    # (2026-12-17). Off by default: recordings go up only over WiFi or wired.
+    recording_upload_over_lte: bool = False
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -985,4 +988,6 @@ class BridgeConfig:
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
             not in ("false", "0", "no", "off"),
             recording_upload_mbps=float(os.environ.get("RECORDING_UPLOAD_MBPS", "0") or "0"),
+            recording_upload_over_lte=os.environ.get("RECORDING_UPLOAD_OVER_LTE", "false").strip().lower()
+            in ("true", "1", "yes", "on"),
         )

@@ -556,7 +556,11 @@ To copy a recording straight from the robot to a PC instead, over SSH, use
 
 Settings in `robot_bridge/.env`: `RECORDING_UPLOAD` (`true`; `false` copies
 nothing, so the robot never frees a recording), `RECORDING_UPLOAD_MBPS` (`0`
-= no cap; megabits a second).
+= no cap; megabits a second), `RECORDING_UPLOAD_OVER_LTE` (`false`: a
+recording is copied only while the robot's uplink is WiFi or wired; on LTE, a
+hotspot or an unknown uplink the copy waits, stops between chunks, and goes on
+when WiFi is back -- the bridge log says `recording upload: waiting -- the
+robot is on LTE` once per change; `true` copies over any uplink).
 
 ### What is kept on the robot
 

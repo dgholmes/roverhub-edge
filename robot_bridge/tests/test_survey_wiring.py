@@ -677,4 +677,5 @@ def test_process_now_is_locked_while_a_site_moves(t):
 def test_main_hands_the_sender_the_queue_late_and_publishes_its_blocked_reason():
     src = Path(main.__file__).read_text(encoding="utf-8")
     assert "survey_queue=lambda: survey_queue[0]," in src
-    assert "connection.survey_queue_blocked = survey_queue[0].blocked_reason" in src
+    # Through survey_queue_block_word: "restarted" reads "paused" on an older shared/.
+    assert "connection.survey_queue_blocked = survey_queue_block_word(survey_queue[0].blocked_reason)" in src

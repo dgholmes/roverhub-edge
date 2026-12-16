@@ -385,6 +385,9 @@ async def test_a_queued_or_processing_survey_is_copied_only_once_processed(tmp_p
     done = await uploader(server, tmp_path).pass_once(asyncio.Event())
     assert set(done) == {"done", "plain", "corrupt"}
     assert set(server.copies) == {"done", "plain", "corrupt"}
+    # Auto on, said explicitly: the same.
+    done = await uploader(server, tmp_path, queue_auto=lambda: True).pass_once(asyncio.Event())
+    assert "queued" not in done and "running" not in done
     # Once processed, the next pass copies it.
     (tmp_path / "queued" / "pipeline" / "queue.json").write_text(json.dumps({"state": "processed"}))
     done = await uploader(server, tmp_path).pass_once(asyncio.Event())
@@ -912,3 +915,168 @@ async def test_a_copy_made_at_another_site_does_not_stop_the_pass(tmp_path):
     done = await up.pass_once(asyncio.Event())
     assert done.get("new") == "copied"
     assert (old / retention.COPIED_FILE).exists()
+
+
+# ---- while the survey queue's auto is paused (0.0.60 fix wave) -----------------------------
+
+def _queued_survey(root, sid, state):
+    d = make_survey(root, sid)
+    (d / "pipeline").mkdir(exist_ok=True)
+    (d / "pipeline" / "queue.json").write_text(json.dumps({"survey_id": sid, "state": state}))
+    return d
+
+
+async def test_while_auto_is_paused_a_queued_recording_is_copied_but_never_a_processing_one(tmp_path):
+    server = FakeServer()
+    _queued_survey(tmp_path, "queued", "queued")
+    _queued_survey(tmp_path, "running", "processing")
+    done = await uploader(server, tmp_path, queue_auto=lambda: False).pass_once(asyncio.Event())
+    assert set(done) == {"queued"} and set(server.copies) == {"queued"}
+
+
+async def test_a_broken_queue_setting_reads_as_auto_on(tmp_path):
+    server = FakeServer()
+    _queued_survey(tmp_path, "queued", "queued")
+
+    def broken():
+        raise OSError("unreadable survey-queue.json")
+
+    done = await uploader(server, tmp_path, queue_auto=broken).pass_once(asyncio.Event())
+    assert done == {}
+
+
+async def test_queue_setting_files_drive_the_uploader(tmp_path):
+    """main hands the uploader QueueSetting.auto: a missing or corrupt
+    survey-queue.json means the default (SURVEY_QUEUE_AUTO, on)."""
+    from survey_queue import QueueSetting
+
+    state = tmp_path / "state"
+    root = tmp_path / "surveys"
+    root.mkdir()
+    _queued_survey(root, "queued", "queued")
+    setting = QueueSetting(state, default=True)
+    server = FakeServer()
+    assert await uploader(server, root, queue_auto=lambda: setting.auto).pass_once(asyncio.Event()) == {}
+    state.mkdir()
+    (state / "survey-queue.json").write_text("{corrupt")
+    assert await uploader(server, root, queue_auto=lambda: setting.auto).pass_once(asyncio.Event()) == {}
+    setting.set(False, "operator")
+    done = await uploader(server, root, queue_auto=lambda: setting.auto).pass_once(asyncio.Event())
+    assert set(done) == {"queued"}
+
+
+def test_main_hands_the_uploader_the_queue_setting():
+    import inspect
+
+    import main
+
+    assert "queue_auto=lambda: survey_queue_setting.auto" in inspect.getsource(main)
+
+
+# ---- never over LTE (2026-12-17) ------------------------------------------------------------
+
+@pytest.mark.parametrize("kind,blocked", [
+    ("wifi", False), ("wired", False), ("lte", True), ("hotspot", True), ("unknown", True), (None, True),
+])
+def test_uplink_gate_allows_only_wifi_and_wired(kind, blocked):
+    report = None if kind is None else {"in_use": kind}
+    assert ru.UplinkGate(lambda: report).blocked() is blocked
+
+
+@pytest.mark.parametrize("kind", ["lte", "hotspot", "unknown", None])
+def test_over_lte_allows_every_uplink(kind):
+    report = None if kind is None else {"in_use": kind}
+    assert ru.UplinkGate(lambda: report, over_lte=True).blocked() is False
+
+
+def test_uplink_gate_logs_once_per_change(caplog):
+    kind = ["lte"]
+    gate = ru.UplinkGate(lambda: {"in_use": kind[0]})
+    with caplog.at_level("INFO", logger="robot_bridge.recording_upload"):
+        for _ in range(5):
+            gate.blocked()
+        kind[0] = "wifi"
+        for _ in range(3):
+            gate.blocked()
+        kind[0] = "lte"
+        gate.blocked()
+    said = [r.getMessage() for r in caplog.records]
+    assert sum("on LTE" in m for m in said) == 2
+    assert sum("allows copying again" in m for m in said) == 1
+    assert gate.reason == "the robot is on LTE"
+
+
+def test_a_broken_report_is_an_unknown_uplink():
+    def broken():
+        raise RuntimeError("no report")
+
+    gate = ru.UplinkGate(broken)
+    assert gate.blocked() is True and gate.reason == "the robot's uplink is unknown"
+
+
+def test_over_lte_comes_from_the_environment(monkeypatch):
+    from config import BridgeConfig
+
+    monkeypatch.delenv("RECORDING_UPLOAD_OVER_LTE", raising=False)
+    assert BridgeConfig.from_env().recording_upload_over_lte is False
+    monkeypatch.setenv("RECORDING_UPLOAD_OVER_LTE", "true")
+    assert BridgeConfig.from_env().recording_upload_over_lte is True
+    monkeypatch.setenv("RECORDING_UPLOAD_OVER_LTE", "0")
+    assert BridgeConfig.from_env().recording_upload_over_lte is False
+
+
+async def test_on_lte_nothing_is_copied_and_wifi_resumes_mid_file(tmp_path):
+    """A file going up when the robot moves onto LTE stops before its next
+    chunk; back on WiFi the copy goes on from where the server got to."""
+    server = FakeServer()
+    make_survey(tmp_path, bag=64 * 20)
+    kind = ["wifi"]
+    gate_hit = threading.Event()
+    hold = threading.Event()
+
+    def chunk(sid, rel, n):
+        if n == 128 and not gate_hit.is_set():
+            kind[0] = "lte"
+            gate_hit.set()
+            hold.wait(10)
+
+    server.after_chunk = chunk
+    gate = ru.UplinkGate(lambda: {"in_use": kind[0]})
+    up = uploader(server, tmp_path, paused=gate.blocked)
+
+    async def release():
+        while not gate_hit.is_set():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)    # the watcher reads the pause and halts
+        hold.set()
+
+    asyncio.ensure_future(release())
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(up.run(stop))
+    for _ in range(300):
+        if hold.is_set():
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    received = len(server.copies["sv-1"]["files"]["bag/bag_0.mcap"]["data"])
+    assert received == 128
+    assert not (tmp_path / "sv-1" / retention.COPIED_FILE).exists()
+    kind[0] = "wifi"
+    for _ in range(300):
+        if (tmp_path / "sv-1" / retention.COPIED_FILE).exists():
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+    assert (tmp_path / "sv-1" / retention.COPIED_FILE).exists()
+    assert len(server.copies["sv-1"]["files"]["bag/bag_0.mcap"]["data"]) == 64 * 20
+
+
+def test_main_pauses_the_uploader_on_the_uplink():
+    import inspect
+
+    import main
+
+    src = inspect.getsource(main)
+    assert "UplinkGate(network_status.report" in src
+    assert "upload_uplink.blocked()" in src

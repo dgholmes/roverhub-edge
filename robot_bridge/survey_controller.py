@@ -1197,10 +1197,29 @@ class SurveyController:
         # one place that sees them all.
         self._hold_detection()
         try:
+            flags = self._acceptance_fields()
+            if flags:
+                self._status = self._status.model_copy(update=flags)
             status = self._schema.SurveyStatus.model_validate(self._status.model_dump())
             self._publish_status(status)
         except Exception:  # noqa: BLE001 -- a status must never break the survey
             logger.exception("survey: publishing the status failed")
+
+    def _acceptance_fields(self) -> Dict[str, Any]:
+        """What the bridge will accept now, for the console (0.0.60, I2):
+        `can_take_over` -- would a START_SURVEY take over this run
+        (takeover_allowed; False outside processing/uploading) -- and
+        `merge` -- the survey being started, recorded or saved is added to a
+        map, so its Stop & save processes now, never later. Gated on state,
+        because _params outlives the run. Nothing on a shared/ without them."""
+        fields = getattr(self._schema.SurveyStatus, "model_fields", {})
+        out: Dict[str, Any] = {}
+        if "can_take_over" in fields:
+            out["can_take_over"] = bool(self.takeover_allowed())
+        if "merge" in fields:
+            out["merge"] = (self._status.state in ("starting", "recording", "saving")
+                            and bool(getattr(self._params, "merge", False)))
+        return out
 
     def publish_current(self) -> None:
         """survey/status as it stands (at start, and on every broker connect)."""
@@ -1318,7 +1337,9 @@ class SurveyController:
             return None
         try:
             return getattr(self._queue, method)(*args, **kw)
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
+            # TypeError: a queue file whose fields have the wrong types (a hand
+            # edit) -- QueueStore.read refuses those, this is belt and braces.
             logger.exception("survey queue: %s%r failed", method, args)
             return None
 
@@ -1387,7 +1408,13 @@ class SurveyController:
         deadline = loop.time() + self._takeover_wait_s
         # Nothing awaited before the cancel: the run must not finish (and
         # mark itself processed) between "queued again" and its cancel.
-        self._queue_call("enqueue", old_id, self._queue_params(old_dir))
+        if self._queue_call("enqueue", old_id, self._queue_params(old_dir)) is None:
+            # The recording could not be put back in line (a disk that will
+            # not take the file): cutting the run now would lose its place
+            # for good. Refused, and the run goes on untouched (M4).
+            raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                 f"survey {old_id!r} is being processed and could not be put back in "
+                                 "the queue -- its processing goes on; stop it first or try again")
         task, ok = self._task, False
         # The cancelled run is no longer current: its late reports, its
         # preview and its own `finally` leave the controller alone.
@@ -1812,10 +1839,15 @@ class SurveyController:
             self._set(state="discarded", stage=None)
 
     # -- STOP_SURVEY --
-    async def stop(self, params, by: Optional[str] = None) -> None:
+    async def stop(self, params, by: Optional[str] = None) -> Optional[dict]:
         """Save or discard; returns once the stop is under way. A stop for a
         survey that is not active is a no-op (a late repeat); for another
-        survey than the active one it is refused."""
+        survey than the active one it is refused.
+
+        Returns None, or -- when a save with process "later" will be
+        processed now instead (0.0.60, I2) -- {"processing": "now", "why":
+        <plain words>}, for the ack's result: a survey added to a map is
+        never queued, and a bridge without a queue has nowhere to put it."""
         async with self._lock:
             active = self._status.survey_id
             if not self.busy:
@@ -1832,12 +1864,21 @@ class SurveyController:
             self._stop_requested = bool(params.save)
             # 0.0.60: Stop & save "later" leaves the recording queued.
             self._stop_later = bool(params.save) and getattr(params, "process", "now") == "later"
+            downgraded = None
+            if self._stop_later and getattr(self._params, "merge", False):
+                downgraded = {"processing": "now",
+                              "why": "this survey is added to a map, so it is processed now -- a survey "
+                                     "added to a map is never queued"}
+            elif self._stop_later and self._queue is None:
+                downgraded = {"processing": "now",
+                              "why": "this robot has no processing queue, so the survey is processed now"}
             if self.state == "starting":
                 # The start flow sees it and ends without recording.
                 if self._task is not None and not self._task.done():
                     self._task.cancel()
-                return
+                return None
             self._task = asyncio.ensure_future(self._stop_flow(bool(params.save), self._stop_later))
+            return downgraded
 
     async def _stop_flow(self, save: bool, later: bool = False) -> None:
         params, stamp = self._params, self._stamp
@@ -1982,20 +2023,24 @@ class SurveyController:
             return
         self._run_token = None
         self._forget()
-        # A REPROCESS_SURVEY that ends on a recording still waiting in the
-        # queue settles it, so the queue does not process it again.
-        settles_queue = (self._queue is not None and self._run_kind == "reprocess"
-                         and getattr(self._queue_call("read", params.survey_id), "state", None) == "queued")
+        # A REPROCESS_SURVEY settles the recording's queue entry (I3), so the
+        # list says what is true: a success makes a queued, failed or
+        # processed entry `processed` with the new map (the queue does not run
+        # it again, and an old failure stops showing); a failure marks only a
+        # queued or failed entry failed -- a map made earlier still stands. A
+        # recording with no entry (from before the queue) gets none.
+        reprocess_state = (getattr(self._queue_call("read", params.survey_id), "state", None)
+                           if self._queue is not None and self._run_kind == "reprocess" else None)
         for warning in (getattr(result, "warnings", None) or []):
             logger.warning("survey %s: %s", params.survey_id, warning)
         if error or result is None or not getattr(result, "map_id", None):
             why = error or "the post-survey pipeline made no map"
-            if queued_run or settles_queue:
+            if queued_run or reprocess_state in ("queued", "failed"):
                 self._queue_call("mark", params.survey_id, "failed", error=str(why)[:QUEUE_ERROR_MAX])
             self._set(state="failed", stage=None, progress=None, error=why,
                       **self._rebuild_cleared(), **self._side(None))
             return
-        if queued_run or settles_queue:
+        if queued_run or reprocess_state in ("queued", "failed", "processed"):
             self._queue_call("mark", params.survey_id, "processed", map_id=result.map_id)
         self._set(state="done", stage=None, progress=1.0, map_id=result.map_id,
                   moved_spots=getattr(result, "moved_spots", None),

@@ -76,10 +76,12 @@ def test_scan_lists_newest_first_with_sizes_and_flags(tmp_path):
     first, second = listed
     assert first == {"survey_id": "sv-new", "bytes": size_of(new), "has_bag": False, "has_cameras": False,
                      "keep": False, "processing": True, "started_at": "2026-11-20T01:00:00+00:00",
-                     "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
+                     "queue_state": "none", "queued_at": None, "map_id": None, "error": None,
+                     "name": "Office", "duration_s": None, "queue_position": None}
     assert second == {"survey_id": "sv-old", "bytes": size_of(old), "has_bag": True, "has_cameras": True,
                       "keep": True, "processing": False, "started_at": "2026-11-18T01:00:00+00:00",
-                      "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
+                      "queue_state": "none", "queued_at": None, "map_id": None, "error": None,
+                      "name": "Office", "duration_s": None, "queue_position": None}
 
 
 def test_scan_marks_a_survey_another_process_is_running(tmp_path):
@@ -458,3 +460,53 @@ def test_main_wires_the_watcher_into_the_registration_the_sender_and_the_loop():
     assert "recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None," in src
     assert "recordings_watcher.poke()" in src[src.index("def publish_survey_status("):]
     assert "recordings_watcher.run(drive_stop)" in src
+
+
+# ---- 0.0.60's waiting list: name, length and place in line --------------------------------
+
+def test_scan_gives_name_length_and_queue_position_in_the_runners_order(tmp_path):
+    from survey_queue import QueueStore
+
+    for sid, when in (("sv-a", "2026-12-01T00:00:00+00:00"), ("sv-b", "2026-12-02T00:00:00+00:00"),
+                      ("sv-c", "2026-12-03T00:00:00+00:00")):
+        sdir = survey(tmp_path, sid, started_at=when)
+        doc = json.loads((sdir / "survey.json").read_text())
+        doc.update(name=f"Hall {sid[-1]}", elapsed_s=600.5)
+        (sdir / "survey.json").write_text(json.dumps(doc))
+    store = QueueStore(tmp_path)
+    store.enqueue("sv-a", {})
+    store.enqueue("sv-b", {})
+    store.mark("sv-c", "processed", map_id="m")
+    store.move_to_front("sv-b")
+    by_id = {r["survey_id"]: r for r in recordings.scan(tmp_path)}
+    assert by_id["sv-b"]["queue_position"] == 1 and by_id["sv-a"]["queue_position"] == 2
+    assert by_id["sv-c"]["queue_position"] is None
+    assert by_id["sv-a"]["name"] == "Hall a" and by_id["sv-a"]["duration_s"] == 600.5
+
+
+@pytest.mark.parametrize("doc", [
+    {"name": "", "elapsed_s": -3}, {"name": 5, "elapsed_s": "long"}, {"elapsed_s": True},
+    {"name": "   ", "elapsed_s": None},
+])
+def test_scan_reads_an_odd_survey_json_as_unknown(tmp_path, doc):
+    sdir = survey(tmp_path, "sv-1")
+    (sdir / "survey.json").write_text(json.dumps(doc))
+    found = recordings.scan(tmp_path)[0]
+    assert found["name"] is None and found["duration_s"] is None
+
+
+def test_scan_caps_a_long_name_and_validates_as_a_kept_recording(tmp_path):
+    from shared.schemas.bridge_status import KeptRecording
+
+    sdir = survey(tmp_path, "sv-1")
+    (sdir / "survey.json").write_text(json.dumps({"name": "N" * 200, "elapsed_s": 12}))
+    found = recordings.scan(tmp_path)[0]
+    assert len(found["name"]) == 80
+    KeptRecording.model_validate(found)
+
+
+def test_scan_of_a_survey_json_that_is_not_an_object(tmp_path):
+    sdir = survey(tmp_path, "sv-1")
+    (sdir / "survey.json").write_text("[1, 2]")
+    found = recordings.scan(tmp_path)[0]
+    assert found["name"] is None and found["duration_s"] is None

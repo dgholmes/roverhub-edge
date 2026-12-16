@@ -1890,7 +1890,11 @@ class CommandSender:
                 if isinstance(took, dict):
                     command.result = took
             elif kind == "STOP_SURVEY":
-                await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
+                # A "later" the bridge processes now anyway (a survey added to
+                # a map, 0.0.60) comes back as {"processing": "now", "why"}.
+                stopped = await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
+                if isinstance(stopped, dict):
+                    command.result = stopped
             elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
                 # A recording kept on the robot (0.0.29): its KEEP file, or the
                 # recording itself gone with its results kept. The ack's result

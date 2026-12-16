@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
-from datetime import datetime, timedelta, timezone
 
 from survey_queue import QUEUE_FILE, QueueSetting, QueueStore
 
@@ -107,3 +107,27 @@ def test_a_survey_id_that_is_not_a_plain_folder_name_is_refused(tmp_path):
             with pytest.raises(ValueError):
                 call(bad, *args)
     assert not (tmp_path.parent / "x").exists()
+
+
+# ---- M5: a wrong-typed field reads as no entry --------------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    {"interrupted": "1"}, {"interrupted": True}, {"interrupted": 1.5}, {"front": "yes"},
+    {"state": 3}, {"queued_at": 5}, {"params": []}, {"map_id": 7}, {"error": ["x"]},
+])
+def test_a_wrong_typed_field_reads_as_corrupt(tmp_path, bad):
+    store = QueueStore(tmp_path)
+    store.enqueue("a", {})
+    path = tmp_path / "a" / "pipeline" / "queue.json"
+    raw = json.loads(path.read_text())
+    raw.update(bad)
+    path.write_text(json.dumps(raw))
+    assert store.read("a") is None
+    assert store.waiting() == []
+
+
+def test_a_queue_file_that_is_not_an_object_reads_as_corrupt(tmp_path):
+    store = QueueStore(tmp_path)
+    (tmp_path / "a" / "pipeline").mkdir(parents=True)
+    (tmp_path / "a" / "pipeline" / "queue.json").write_text("[1, 2]")
+    assert store.read("a") is None

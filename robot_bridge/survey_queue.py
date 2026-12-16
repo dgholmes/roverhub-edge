@@ -93,6 +93,28 @@ class QueueEntry:
     params: Dict[str, Any] = field(default_factory=dict)
 
 
+# QueueEntry's fields and the types queue.json may hold them in. `int` is
+# checked with type(...) is int, so a bool (an int to isinstance) is refused.
+_FIELD_TYPES: Dict[str, tuple] = {
+    "state": (str,), "queued_at": (str, type(None)), "front": (bool,), "interrupted": (int,),
+    "map_id": (str, type(None)), "error": (str, type(None)), "params": (dict,),
+}
+
+
+def _entry_types_ok(fields: Dict[str, Any]) -> bool:
+    if "state" not in fields:
+        return False
+    for name, value in fields.items():
+        allowed = _FIELD_TYPES.get(name)
+        if allowed is None:
+            continue
+        if int in allowed and type(value) is not int:
+            return False
+        if int not in allowed and not isinstance(value, allowed):
+            return False
+    return True
+
+
 class QueueStore:
     """Per-recording queue files under the survey root."""
 
@@ -112,13 +134,23 @@ class QueueStore:
         return self._clock().isoformat()
 
     def read(self, survey_id: str) -> Optional[QueueEntry]:
+        """The recording's entry, or None: no file, or one that cannot be
+        trusted. Every field is type-checked, so a hand edit or a stray
+        writer ({"interrupted": "1"}) reads as no entry here rather than
+        raising later in arithmetic -- a wrong queue.json must never stop
+        the bridge from starting."""
         try:
             raw = json.loads(self._path(survey_id).read_text(encoding="utf-8"))
-            known = {k: raw[k] for k in QueueEntry.__dataclass_fields__ if k in raw}
-            known["survey_id"] = survey_id
-            return QueueEntry(**known)
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError):
             return None
+        if not isinstance(raw, dict):
+            return None
+        known = {k: raw[k] for k in QueueEntry.__dataclass_fields__ if k in raw}
+        known["survey_id"] = survey_id
+        if not _entry_types_ok(known):
+            logger.warning("survey queue: %s's queue file has a wrong-typed field; ignoring it", survey_id)
+            return None
+        return QueueEntry(**known)
 
     def write(self, entry: QueueEntry) -> None:
         _check_id(entry.survey_id)
@@ -235,10 +267,11 @@ RECORDING_GONE = "the recording is gone"
 # QueueSetting's paused_reason values the runner writes.
 PAUSED_BY_RESTART = "restart"
 PAUSED_BY_OPERATOR = "operator"
-# What a Process now does not wait for: a low battery, and a copy to the
-# server (it pauses by itself once processing starts). main's blockers()
-# lists these two last, so either answer means nothing else applies.
-PROCESS_NOW_IGNORES = ("uploading", "battery")
+# What a Process now does not wait for: a low battery. main's blockers() lists
+# it last, so that answer means nothing else applies. (A copy to the server
+# holds neither auto nor Process now: the uploader pauses by itself while the
+# controller is busy, which is what makes "process first, upload second" true.)
+PROCESS_NOW_IGNORES = ("battery",)
 
 # The states in which the survey itself has the robot: a recording is being
 # started, made or saved. Processing or uploading is a run (the runner's own,
@@ -301,30 +334,30 @@ class QueueRunner:
     - the survey controller is idle -- nothing is being started, recorded,
       saved or processed, and no taken-over run is still stopping;
     - ``blockers()`` names nothing: no mission run, no nav goal, battery not
-      under SAFETY_MIN_BATTERY_PCT, room on the disk, no recording copy in
-      progress (main builds it; the first that applies is the reason);
+      under SAFETY_MIN_BATTERY_PCT, room on the disk (main builds it; the
+      first that applies is the reason). A recording copy to the server does
+      not hold it: the uploader pauses by itself while a run goes;
     - all of the above have held for ``idle_s`` (SURVEY_QUEUE_IDLE_S) without
       a break, so the runner does not start between two commands of an
       operator who is about to survey again. Any break -- a blocker, the
-      controller busy, auto off -- starts the wait again. A new runner (a
-      bridge start) starts with a full wait too.
+      controller busy, auto off, a command a person sent (note_activity) --
+      starts the wait again. A new runner (a bridge start) starts with a
+      full wait too.
 
     PROCESS NOW (process_now) moves a recording to the front and marks it
     pending in memory. A pending recording skips the idle wait, starts while
-    auto is off, and ignores a low battery and a copy in progress (the
-    operator asked for it; the copy pauses by itself once processing
-    starts). It still waits for a survey, a mission, a walk and the disk,
+    auto is off, and ignores a low battery (the operator asked for it). It
+    still waits for a survey, a mission, a walk and the disk,
     and for a run already going: "a Process now for another
     recording waits for the current run". Pending lives only in memory on
     purpose: the front flag is on disk, but a bridge that restarted after a
     power cut must not start that recording again by itself.
 
     ``blockers()`` returns one reason. For Process now to ignore only the
-    copy and the battery, main lists "uploading" then "battery" LAST: either
-    answer then means nothing else holds the start. Auto still honours
-    "uploading", which since the uploader skips queued and processing
-    recordings means only the copy of a recording just processed: process
-    first, upload second (spec 6.4).
+    battery, main lists "battery" LAST: that answer then means nothing else
+    holds the start. Uploads hold nothing: the uploader pauses between
+    chunks while the controller is busy, so a run that starts mid-copy has
+    the computer to itself -- process first, upload second (spec 6.4).
 
     A RECORDING THAT CANNOT START. process_queued's refusals are sorted so a
     bad head never blocks the line or is retried every 5 s:
@@ -336,8 +369,11 @@ class QueueRunner:
     poll tries again.
 
     WHAT THE CONSOLE SEES. ``blocked_reason`` is why nothing is starting:
-    None (going, or waiting out the idle time), "paused", "surveying",
-    "mission", "walking", "battery", "disk" or "uploading". ``on_change`` is
+    None (going, or waiting out the idle time), "paused" (the operator),
+    "restarted" (auto paused itself after a run was cut short; Resume clears
+    it), "surveying", "mission", "walking", "battery" or "disk". It never
+    says "uploading" any more (the literal stays in shared only for
+    compatibility). ``on_change`` is
     called when it, auto, or a recording's queue state changed here, never on
     an unchanged tick: main re-publishes the retained registration from it.
 
@@ -361,10 +397,19 @@ class QueueRunner:
         self._pending: List[str] = []
         self._refusal: Optional[Exception] = None
         self._idle_since: Optional[float] = clock()
-        self._blocked: Optional[str] = None if setting.auto else "paused"
+        self._blocked: Optional[str] = None if setting.auto else self._paused_word()
         self._seen = (setting.auto, self._blocked)
 
     # -- what the console sees --
+    def _paused_word(self) -> str:
+        """Why auto is off, as SurveyQueueBlock says it: "restarted" when a
+        bridge start paused it (on_interrupted_run), "paused" otherwise."""
+        try:
+            restart = self._setting.paused_reason == PAUSED_BY_RESTART
+        except Exception:  # noqa: BLE001 -- the reason is only words
+            restart = False
+        return "restarted" if restart else "paused"
+
     @property
     def blocked_reason(self) -> Optional[str]:
         return self._blocked
@@ -388,6 +433,17 @@ class QueueRunner:
             self._idle_since = None
         self._blocked = reason
         self._changed()
+
+    def note_activity(self) -> None:
+        """A person sent the robot a command: start the idle wait again, so
+        the queue never starts a run between two commands of an operator who
+        is driving or about to survey again (I4). Only the wait -- a run
+        already going is not stopped, and a pending Process now (which skips
+        the wait) is not delayed. main calls it from its command path,
+        except for the queue's own PROCESS_SURVEY_NOW and SET_SURVEY_QUEUE,
+        which would otherwise defeat themselves. Event loop thread only."""
+        if self._idle_since is not None:
+            self._idle_since = self._clock()
 
     # -- the loop --
     def poke(self) -> None:
@@ -435,7 +491,7 @@ class QueueRunner:
         self._pending = [s for s in self._pending if s in ids]
         auto = self._setting.auto
         if not auto and not self._pending:
-            self._block("paused")
+            self._block(self._paused_word())
             return
         while waiting:
             if self._pending:
@@ -460,9 +516,9 @@ class QueueRunner:
             waiting = [e for e in waiting if e.survey_id != head.survey_id]
             self._pending = [s for s in self._pending if s != head.survey_id]
             if not auto and not self._pending:
-                self._block("paused")
+                self._block(self._paused_word())
                 return
-        self._block(None if auto else "paused")
+        self._block(None if auto else self._paused_word())
 
     async def _start(self, survey_id: str) -> str:
         """process_queued: "started", "skip" (failed it; try the next),
@@ -560,8 +616,8 @@ class QueueRunner:
         self._setting.set(auto, None if auto else PAUSED_BY_OPERATOR)
         self._idle_since = self._clock() if auto else None
         if not auto and not self._pending:
-            self._blocked = "paused"
-        elif self._blocked == "paused":
+            self._blocked = self._paused_word()
+        elif self._blocked in ("paused", "restarted"):
             self._blocked = None
         self._changed(force=True)
         self.poke()
@@ -577,5 +633,5 @@ class QueueRunner:
         self._setting.set(False, PAUSED_BY_RESTART)
         self._idle_since = None
         if not self._pending:
-            self._blocked = "paused"
+            self._blocked = self._paused_word()
         self._changed(force=True)

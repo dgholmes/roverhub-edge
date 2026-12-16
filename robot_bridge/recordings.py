@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import shutil
 import sys
 import time
@@ -85,14 +86,46 @@ def _has_cameras(survey: Path) -> bool:
     return (survey / "cameras").exists() or any(p.is_dir() for p in survey.glob("*_cameras"))
 
 
-def _started_at(survey: Path, when: float) -> str:
+def _survey_doc(survey: Path) -> dict:
+    """survey.json as a dict; {} when it is missing, unreadable or not an object."""
     try:
-        started = json.loads((survey / "survey.json").read_text(encoding="utf-8")).get("started_at")
-    except (OSError, ValueError, AttributeError):
-        started = None
+        doc = json.loads((survey / "survey.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _started_at(doc: dict, when: float) -> str:
+    started = doc.get("started_at")
     if isinstance(started, str) and started:
         return started
     return datetime.fromtimestamp(when, tz=timezone.utc).isoformat()
+
+
+# KeptRecording.name is capped at 80 characters (StartSurveyParams.name's cap).
+_MAX_NAME_CHARS = 80
+
+
+def _name(doc: dict) -> Optional[str]:
+    """The survey's name as the operator gave it (survey.json `name`), or None."""
+    name = doc.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:_MAX_NAME_CHARS]
+    return None
+
+
+def _duration_s(doc: dict) -> Optional[float]:
+    """How long the survey recorded (survey.json `elapsed_s`, written at Stop),
+    or None: not written (a survey cut short by a restart), or not a sane
+    number -- one bad survey.json must not make the whole registration
+    invalid."""
+    value = doc.get("elapsed_s")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if math.isnan(value) or math.isinf(value) or value < 0:
+        return None
+    return value
 
 
 def _when(survey: Path) -> float:
@@ -118,15 +151,29 @@ def _queue_state(root: Path, survey_id: str) -> Tuple[str, Optional[str], Option
     return entry.state, entry.queued_at, entry.map_id, error
 
 
+def _queue_positions(root: Path) -> dict:
+    """{survey_id: 1-based place} for every queued recording, in the order
+    the queue runner takes them (QueueStore.waiting: moved-to-front first,
+    then oldest)."""
+    from survey_queue import QueueStore
+
+    return {e.survey_id: i for i, e in enumerate(QueueStore(root).waiting(), start=1)}
+
+
 def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDINGS) -> List[dict]:
     """The surveys under `root`, newest first, at most `limit`, each as
     KeptRecording's fields. `active`: the survey the controller is starting,
     recording, saving or processing (marked `processing`). Walks the disk:
-    call it off the event loop."""
+    call it off the event loop.
+
+    0.0.60's waiting list: `name` and `duration_s` from survey.json, and
+    `queue_position` (1-based, the runner's order) for a queued recording.
+    Each is None when unknown."""
     root = Path(root)
     if not root.is_dir():
         return []
     retention = _retention()
+    positions = _queue_positions(root)
     now = time.time()
     dated = sorted(((_when(p), p.name, p) for p in root.iterdir() if retention.is_survey_dir(p)), reverse=True)
     # Recordings in the processing queue are always listed (the console must
@@ -138,6 +185,7 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
     for when, name, survey in sorted(held + rest, reverse=True):
         try:
             queue_state, queued_at, map_id, error = _queue_state(root, name)
+            doc = _survey_doc(survey)
             out.append({
                 "survey_id": name,
                 "bytes": int(retention._size(survey)),
@@ -145,11 +193,14 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
                 "has_cameras": _has_cameras(survey),
                 "keep": (survey / retention.KEEP_FILE).exists(),
                 "processing": name == active or _running(survey, now),
-                "started_at": _started_at(survey, when),
+                "started_at": _started_at(doc, when),
                 "queue_state": queue_state,
                 "queued_at": queued_at,
                 "map_id": map_id,
                 "error": error,
+                "name": _name(doc),
+                "duration_s": _duration_s(doc),
+                "queue_position": positions.get(name) if queue_state == "queued" else None,
             })
         except OSError:
             # Gone mid-scan (retention ran): the next scan has the truth.
