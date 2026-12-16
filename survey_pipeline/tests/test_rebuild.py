@@ -162,14 +162,14 @@ def _config(root, **rebuild_kw):
                           rebuild=RebuildOptions(**rebuild_kw))
 
 
-def _rebuild(survey_dir, config, system, save=None, report=None, **kw):
+def _rebuild(survey_dir, config, system, save=None, report=None, params=None, **kw):
     seen = []
 
     async def default_report(stage, fraction):
         seen.append((stage, fraction))
 
     outcome = asyncio.run(rebuild.rebuild_survey(
-        survey_dir, dict(PARAMS), config, report or default_report, system=system,
+        survey_dir, dict(PARAMS, **(params or {})), config, report or default_report, system=system,
         save=save or FakeSave(), env={"PATH": "/usr/bin", "CYCLONEDDS_URI": "file:///robot.xml",
                                       "ROS_DOMAIN_ID": "0"},
         recorder_wait_s=0.0, settle_s=0.0, poll_s=0.005, **kw))
@@ -770,3 +770,50 @@ def test_the_preview_switch_and_the_server_stage():
 def test_survey_rebuild_preview_env(monkeypatch):
     monkeypatch.setenv("SURVEY_REBUILD_PREVIEW", "0")
     assert PipelineConfig.from_env().rebuild.preview is False
+
+
+# --------------------------------------------------------------------------
+# the operator's stop: map one storey, leave the stairs out (2026-12-16)
+# --------------------------------------------------------------------------
+
+def test_a_stop_rebuilds_only_the_walk_before_it_and_is_not_a_break(survey, monkeypatch):
+    monkeypatch.setattr(rebuild, "MIN_STOP_AT_S", 1.0)    # the test bag is 12 s
+    sdir, _ = survey
+    system = FakeSystem()
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, params={"stop_at_s": 6.0})
+    record = json.loads((sdir / "pipeline" / "rebuild" / "rebuild.json").read_text())
+    assert record["stopped_before"]["stop_at_s"] == 6.0 and record["stopped_before"]["at"] == "0:06"
+    assert record["stopped_before"]["whole_scans"] == 120 and record["scans"] < 120
+    assert record["bag_seconds"] == 6.0 and "cut" not in record
+    assert record["attempts"][0]["stop_at_s"] == 6.0
+    assert outcome.warning is None
+    assert "as asked" in (sdir / "pipeline" / "pipeline.log").read_text()
+
+
+def test_a_changed_stop_rebuilds_again_and_the_same_stop_does_not(survey, monkeypatch):
+    monkeypatch.setattr(rebuild, "MIN_STOP_AT_S", 1.0)    # the test bag is 12 s
+    sdir, _ = survey
+    _rebuild(sdir, _config(sdir.parent), FakeSystem())
+    stopped = FakeSystem()
+    _rebuild(sdir, _config(sdir.parent), stopped, params={"stop_at_s": 6.0})
+    assert len(stopped.spawned) == 3
+    same = FakeSystem()
+    _rebuild(sdir, _config(sdir.parent), same, params={"stop_at_s": 6.0})
+    assert same.spawned == []
+
+
+def test_a_stop_past_the_end_keeps_it_all_and_nonsense_is_refused(survey):
+    sdir, _ = survey
+    _rebuild(sdir, _config(sdir.parent), FakeSystem(), params={"stop_at_s": 3600})
+    record = json.loads((sdir / "pipeline" / "rebuild" / "rebuild.json").read_text())
+    assert record["scans"] == 120 and "all of it" in record["stopped_before"]["note"]
+    for bad in ("soon", -5, 1.0, float("nan")):
+        with pytest.raises(PipelineError):
+            rebuild.operator_stop_s({"stop_at_s": bad})
+    assert rebuild.operator_stop_s({}) is None
+
+
+@pytest.mark.parametrize("text,seconds", [("22:15", 1335.0), ("1335", 1335.0), ("1:02:03", 3723.0)])
+def test_the_cli_reads_stop_times(text, seconds):
+    from survey_pipeline.__main__ import _stop_at
+    assert _stop_at(text) == seconds

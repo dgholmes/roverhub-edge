@@ -96,6 +96,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -141,6 +142,9 @@ LEFTOVER_STOP_S = 5.0
 # Attempt 1 fills this much of the rebuild's progress; a retry the rest.
 FIRST_ATTEMPT_SHARE = 0.9
 CUT_START_SLACK_S = 5.0
+# The operator's stop (params["stop_at_s"]) must leave at least this much
+# walking to make a map of.
+MIN_STOP_AT_S = 30.0
 
 ProgressFn = Callable[[str, float], Awaitable[None]]
 
@@ -816,6 +820,21 @@ def _nice_now() -> Optional[int]:
         return None
 
 
+def operator_stop_s(params: Optional[dict]) -> Optional[float]:
+    """The operator's "rebuild only up to here" (params["stop_at_s"], seconds into
+    the recording), or None. Refuses nonsense rather than guessing."""
+    value = (params or {}).get("stop_at_s")
+    if value is None:
+        return None
+    try:
+        stop = float(value)
+    except (TypeError, ValueError):
+        raise PipelineError("stop_at_s must be seconds into the recording, not {!r}".format(value)) from None
+    if not (math.isfinite(stop) and stop >= MIN_STOP_AT_S):
+        raise PipelineError("stop_at_s must be at least {:.0f} s into the recording".format(MIN_STOP_AT_S))
+    return round(stop, 1)
+
+
 async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: PipelineConfig,
                          report: Optional[ProgressFn] = None, *, fresh: bool = False,
                          system: Optional[System] = None, env: Optional[Dict[str, str]] = None,
@@ -863,8 +882,10 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
         return _outcome(record)
     fingerprint = _bag_fingerprint(bag_file)
     previous = sources.read_record(survey_dir)
+    stop_asked = operator_stop_s(params)
     if (not fresh and previous and previous.get("finished_at") and not previous.get("disabled")
-            and previous.get("bag") == fingerprint):
+            and previous.get("bag") == fingerprint
+            and (previous.get("stopped_before") or {}).get("stop_at_s") == stop_asked):
         _log_line(survey_dir, "already done ({}): {}".format(previous.get("used"), previous.get("why")))
         await _tell_watch(watch, "finished", dict(previous))
         return _outcome(previous)
@@ -890,6 +911,27 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
             await tell(STAGE_BREAK_CHECK, 0.0)
             cut = await legs.live_break()
             stop_at_s: Optional[float] = None
+            if stop_asked is not None and (cut is None or stop_asked < float(cut["cut_s"])):
+                # THE OPERATOR'S STOP (2026-12-16): replay only the walk before
+                # this moment, e.g. just before the robot took the stairs to
+                # another storey -- the floor is mapped alone, and the stairs
+                # stay in the recording (and its own path) to place the floors.
+                # Not a break: nothing went wrong, so no break warning.
+                cut = None
+                if stop_asked < seconds:
+                    stop_at_s = stop_asked
+                    whole = scans
+                    scans = max(int(scans * max(stop_at_s - CUT_START_SLACK_S, 1.0) / seconds), 1)
+                    record["stopped_before"] = {"stop_at_s": stop_asked, "at": legs_check._mmss(stop_asked),
+                                                "whole_scans": whole,
+                                                "whole_seconds": round(seconds, 1)}
+                    record.update({"scans": scans, "bag_seconds": round(stop_at_s, 1)})
+                    seconds = stop_at_s
+                    _log_line(survey_dir, "rebuilding only the first {} of the survey, as asked "
+                              "({:,} of {:,} scans)".format(legs_check._mmss(stop_at_s), scans, whole))
+                else:
+                    record["stopped_before"] = {"stop_at_s": stop_asked, "at": legs_check._mmss(stop_asked),
+                                                "note": "after the recording's end: all of it"}
             if cut is not None and seconds > 0:
                 # THE BREAK: replay only what came before it. The expected
                 # scans leave out CUT_START_SLACK_S, which the player spends
