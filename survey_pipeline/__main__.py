@@ -6,7 +6,7 @@
     python -m survey_pipeline loop-close ~/surveys/<id> [--fresh] [--min-gap 15] [--radius 3]
     python -m survey_pipeline process ~/surveys/<id> --source loopclosed [...]
     python -m survey_pipeline find-moving <id> --map-id MAP [--floor 0] [--sensitivity 0.5]
-    python -m survey_pipeline retention [--dry-run]
+    python -m survey_pipeline retention [--delete]   (reports only, unless --delete)
     python -m survey_pipeline save-map ~/surveys/<id>/map.pcd
     python -m survey_pipeline replay-files ~/surveys/<id> [--no-upload]
     python -m survey_pipeline replay-files ~/surveys/<id> --import /tmp/rp_A --label "A stock 1x"
@@ -326,8 +326,11 @@ def main(argv: Optional[list] = None) -> int:
     f.add_argument("--floor", type=int, default=0)
     f.add_argument("--sensitivity", type=float, default=0.5,
                    help="0 = only the clearest cases, 1 = anything with some evidence (default 0.5)")
-    r = sub.add_parser("retention", help="prune old survey recordings now")
-    r.add_argument("--dry-run", action="store_true", help="only say what would go")
+    r = sub.add_parser("retention", help="report the disk and what could be freed by hand")
+    r.add_argument("--dry-run", action="store_true", help="only say what would go (the default)")
+    r.add_argument("--delete", action="store_true",
+                   help="really delete copied recordings and old results (an operator's decision: "
+                        "nothing deletes originals automatically since 2026-12-16)")
     s = sub.add_parser("save-map", help="call FAST-LIO2's /map_save and wait for the file")
     s.add_argument("pcd", type=Path, help="FAST-LIO2's map_file_path")
     s.add_argument("--timeout", type=float, default=60.0)
@@ -393,9 +396,11 @@ def main(argv: Optional[list] = None) -> int:
         return 0 if record.get("used") == "rebuild" else 1
     elif args.command == "retention":
         from . import retention
-        actions = retention.apply(config.survey_root, config, dry_run=args.dry_run,
+        dry = args.dry_run or not args.delete
+        actions = retention.apply(config.survey_root, config, dry_run=dry,
                                   verify=retention.server_verifier(config))
-        print(json.dumps({"root": str(config.survey_root), "dry_run": args.dry_run,
+        print(json.dumps({"root": str(config.survey_root), "dry_run": dry,
+                          "disk": retention.disk_check(config.survey_root, config),
                           "actions": actions}, indent=2))
         return 0
     else:

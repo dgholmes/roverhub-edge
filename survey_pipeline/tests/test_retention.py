@@ -311,3 +311,47 @@ def test_server_verifier_asks_get_recording_once(monkeypatch):
     assert not verify("s0", {"map.pcd": (2, "a" * 64)})
     assert not verify("gone", {"map.pcd": (1, "a" * 64)})
     assert calls[0] == ("GET", "/surveys/s0/recording", 1)
+
+
+# ---- 2026-12-16: nothing deletes automatically; a low disk is an alert --------------
+
+
+def test_the_disk_check_alerts_and_deletes_nothing(tmp_path):
+    old = _survey(tmp_path, "s0", age_h=5)
+    _mark_copied(old)
+    _survey(tmp_path, "s1", age_h=1)
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    disk = retention.disk_check(tmp_path, _config(min_free=100), free_bytes=lambda _r: 10)
+    assert disk["low"] and "Nothing was deleted" in disk["message"]
+    assert disk["could_free_gb"] == 0.0  # 115 bytes: rounds to 0 GB, but counted
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before
+    fine = retention.disk_check(tmp_path, _config(min_free=100), free_bytes=lambda _r: 10 ** 6)
+    assert not fine["low"] and fine["message"] == ""
+
+
+def test_the_pipeline_never_calls_the_deleting_apply():
+    import inspect
+
+    from survey_pipeline import pipeline
+
+    source = inspect.getsource(pipeline)
+    assert "retention.apply(" not in source
+    assert "retention.disk_check(" in source
+
+
+def test_the_retention_cli_only_reports_unless_told_to_delete(tmp_path, monkeypatch, capsys):
+    from survey_pipeline import __main__ as cli
+
+    d = _survey(tmp_path, "s0", age_h=5)
+    _mark_copied(d)
+    config = SimpleNamespace(survey_root=tmp_path, keep_results=20, min_free_keep_bytes=10 ** 15,
+                             cloud_api_url="")
+    monkeypatch.setattr(cli, "load_backend_env", lambda *_a: None)
+    monkeypatch.setattr(cli.PipelineConfig, "from_env", staticmethod(lambda: config))
+    monkeypatch.setattr(retention, "disk_free_bytes", lambda _r: 0)
+    assert cli.main(["retention"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True and out["disk"]["low"] and [a["survey"] for a in out["actions"]] == ["s0"]
+    assert _bag(tmp_path, "s0")  # reported, not deleted
+    assert cli.main(["retention", "--delete"]) == 0
+    assert not _bag(tmp_path, "s0")  # a person asked

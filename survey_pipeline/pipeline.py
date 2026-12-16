@@ -57,7 +57,7 @@ stopped by then -- see fastlio.py):
      device) is also kept for the 3-D cloud localiser, thinned and cut as it
      keeps a map: pipeline/localisation_cloud.pcd and .json (2026-12-03). Not
      kept is a warning, never a failure;
-  7. tidy old recordings (retention.py).
+  7. check the disk and warn when it is low (retention.disk_check); nothing is deleted.
 
 Why the server levels, not the device: the backend already levels every survey
 upload and records the rotation it applied; levelling here too would make the
@@ -506,15 +506,17 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
                                "the map editor can draw one".format(error))
     del raw
 
-    # 7. tidy
+    # 7. the disk: checked, never tidied. Since 2026-12-16 (operator) nothing
+    # deletes a survey's originals automatically; a disk short of space is an
+    # alert (retention.disk_check), and freeing it is a person's decision.
     progress(STAGE_TIDY)
     try:
-        pruned = retention.apply(config.survey_root, config, protect={survey_dir.resolve()},
-                                 verify=retention.server_verifier(config))
-        if pruned:
-            result.details["retention"] = pruned
+        disk = retention.disk_check(config.survey_root, config)
+        result.details["disk"] = disk
+        if disk["low"]:
+            result.warnings.append(disk["message"])
     except OSError as error:
-        result.warnings.append("could not tidy old recordings: {}".format(error))
+        result.warnings.append("could not check the robot's disk: {}".format(error))
     progress(STAGE_TIDY, 1.0)
 
 

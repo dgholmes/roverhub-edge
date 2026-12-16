@@ -11,6 +11,17 @@ A survey leaves two kinds of files in `<SURVEY_ROOT>/<survey_id>/`:
                   counts.npz (~40-60 MB together). Enough to re-run FIND_MOVING
                   at another sensitivity, which only re-judges the counts.
 
+THE RULE CHANGED AGAIN ON 2026-12-16 (operator): NOTHING DELETES ORIGINALS
+AUTOMATICALLY. Every survey is an asset. After a processed survey the pipeline
+only checks the disk (disk_check): below SURVEY_MIN_FREE_KEEP_GB (40) free it
+warns, in the survey's result, and deletes nothing. The deletion below is run
+only by a person: `python -m survey_pipeline retention --delete` (without
+--delete it reports what could be freed) or the console's Delete recording.
+The survey controller's SURVEY_MIN_FREE_GB still refuses a new survey when
+the disk is truly full.
+
+What follows is the rule `--delete` applies (from 2026-12-10).
+
 THE RULE CHANGED ON 2026-12-10 (operator). Until then the robot kept the
 recordings of the newest 5 surveys within 30 GB and deleted the rest, copy or
 no copy -- and so deleted the 11-29 PictSquare 2F survey's lidar bag, which
@@ -238,6 +249,36 @@ def _derived(survey: Path) -> List[Path]:
 
 def disk_free_bytes(root: Path) -> int:
     return int(shutil.disk_usage(str(root)).free)
+
+
+GIB = 1024 ** 3
+
+
+def disk_check(root: Path, config, free_bytes: Optional[Callable[[Path], int]] = None) -> dict:
+    """The robot's survey disk against `config.min_free_keep_bytes`: {"free_gb",
+    "threshold_gb", "low", "could_free_gb" (copied recordings a person could
+    delete with `retention --delete`), "message"}. Reads only."""
+    root = Path(root)
+    free = (free_bytes or disk_free_bytes)(root if root.is_dir() else root.parent)
+    threshold = int(config.min_free_keep_bytes)
+    low = free < threshold
+    could = 0
+    if low and root.is_dir():
+        could = sum(a["bytes"] for a in plan(root, config.keep_results, threshold, free,
+                                             verify_max_age_s=float(getattr(
+                                                 config, "recording_verify_max_age_s", VERIFY_MAX_AGE_S)))
+                    if a["what"] == "recording")
+    out = {"free_gb": round(free / GIB, 1), "threshold_gb": round(threshold / GIB, 1), "low": low,
+           "could_free_gb": round(could / GIB, 1), "message": ""}
+    if low:
+        out["message"] = (
+            "the robot's disk is low: {:.1f} GB free, under {:.0f} GB. Nothing was deleted -- surveys are "
+            "kept. {}Free space by hand (Delete recording on a survey copied to the cloud, or "
+            "`python -m survey_pipeline retention --delete`), or add storage".format(
+                out["free_gb"], out["threshold_gb"],
+                "{:.1f} GB of recordings already have a checked copy on the cloud. ".format(out["could_free_gb"])
+                if could else ""))
+    return out
 
 
 def plan(root: Path, keep_results: int, min_free_keep_bytes: int, free_bytes: int,
