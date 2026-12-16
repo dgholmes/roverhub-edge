@@ -37,7 +37,7 @@ REPLAY_TAKE_FIELDS = [
     "take_id", "survey_id", "source", "label", "preset", "window_start_s",
     "window_duration_s", "rate", "status", "progress", "error", "poses",
     "scans_in_window", "kept_up", "first_bad_s", "late_segments", "take_m", "legs_m",
-    "has_legs", "fit", "fit_residual_m", "created_at", "warnings",
+    "has_legs", "fit", "fit_residual_m", "created_at", "warnings", "kind", "path_t0_bag_s",
 ]
 TAKE_SEGMENT_FIELDS = [
     "start_s", "end_s", "legs_m", "take_m", "ratio", "heading_diff_deg", "z_range_m",
@@ -232,6 +232,8 @@ def test_written_files_carry_every_field(tmp_path):                      # contr
         assert segments and all(sorted(s) == sorted(TAKE_SEGMENT_FIELDS) for s in segments)
         paths = json.loads((path.parent / "paths.json").read_text(encoding="utf-8"))
         assert sorted(paths) == ["legs", "take", "take_id"] and paths["take_id"] == take["take_id"]
+        assert take["kind"] is None
+        assert isinstance(take["path_t0_bag_s"], float) and take["path_t0_bag_s"] >= 0.0
         for row in paths["take"] + paths["legs"]:
             assert len(row) == 5 and all(math.isfinite(v) for v in row)
             assert all(round(v, 3) == v for v in row)

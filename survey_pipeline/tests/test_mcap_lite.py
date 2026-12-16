@@ -97,3 +97,21 @@ def test_custom_msg_matches_the_root_tests_layout():
     timebase, points = sb.parse_custom_msg(custom_msg_cdr(1_794_215_441_187_266_917, local))
     assert timebase == 1_794_215_441_187_266_917
     assert np.allclose(points["x"], [1.0, -4.5]) and np.allclose(points["z"], [3.0, 1.5])
+
+
+def test_bag_start_is_the_statistics_else_the_earliest_front_message(tmp_path):
+    from bagkit import add_statistics
+    path = tmp_path / "b.mcap"
+    msgs = [("/a", "x/msg/Y", 1_000 + i, b"\x00\x01\x00\x00") for i in range(5)]
+    msgs.insert(2, ("/b", "x/msg/Y", 900, b"\x00\x01\x00\x00"))   # out of order, earliest
+    write_mcap(path, msgs)
+    assert mcap_lite.statistics_start_time(path) is None          # no summary
+    assert mcap_lite.bag_start_ns(path) == 900
+    add_statistics(path, 900)
+    assert mcap_lite.statistics_start_time(path) == 900 and mcap_lite.bag_start_ns(path) == 900
+    # the summary does not disturb a front-to-back read
+    with open(path, "rb") as handle:
+        assert len(list(mcap_lite.Reader(handle).iter_messages())) == 6
+    cut = tmp_path / "cut.mcap"
+    cut.write_bytes(path.read_bytes()[:-20])                      # killed recorder: no footer
+    assert mcap_lite.statistics_start_time(cut) is None and mcap_lite.bag_start_ns(cut) == 900

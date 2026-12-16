@@ -252,6 +252,23 @@ def write_mcap(path: Path, messages: Sequence[Tuple[str, str, int, bytes]], chun
     Path(path).write_bytes(bytes(out))
 
 
+def add_statistics(path: Path, message_start_time: int) -> None:
+    """Give a footer-terminated file written by write_mcap a summary holding
+    one Statistics record (message_start_time as given), with the footer
+    pointing at it -- what rosbag2 writes when it stops cleanly."""
+    data = bytearray(Path(path).read_bytes())
+    tail = 9 + 20 + len(MAGIC)
+    assert data[-len(MAGIC):] == MAGIC and data[-tail] == 0x02, "write_mcap(footer=True) first"
+    body = data[:-tail]
+    summary_start = len(body)
+    stats = struct.pack("<QHIIIIQQ", 1, 0, 0, 0, 0, 0, message_start_time, message_start_time)
+    stats += struct.pack("<I", 0)                 # channel_message_counts: empty map
+    body += _rec(0x0B, stats)
+    body += _rec(0x02, struct.pack("<QQI", summary_start, 0, 0))
+    body += MAGIC
+    Path(path).write_bytes(bytes(body))
+
+
 def write_metadata(bag_dir: Path, counts: dict) -> None:
     lines = ["rosbag2_bagfile_information:", "  version: 5", "  storage_identifier: mcap",
              "  message_count: {}".format(sum(counts.values())), "  topics_with_message_count:"]
