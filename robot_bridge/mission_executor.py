@@ -103,6 +103,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import (
     TYPE_CHECKING, Awaitable, Callable, Dict, List, Literal, Optional, Protocol, Set, Tuple, Union,
 )
@@ -349,6 +350,15 @@ def _utc_now_iso() -> str:
     return utc_now().isoformat()
 
 
+def _iso_plus(iso: str, seconds: float) -> Optional[str]:
+    """`iso` moved on by `seconds`, in the same form; None if unreadable."""
+    try:
+        at = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (at + timedelta(seconds=seconds)).isoformat()
+
+
 def _is_home_command(command, home_id: Optional[str]) -> bool:
     """`command` is the walk home's own goal: its RETURN (`home_id`), the goal
     resumed as NAV_GOTO under the same id, or an auto-resolve of it."""
@@ -532,6 +542,9 @@ class _Effects:
     def __init__(self, ex: "MissionExecutor", run: _Run) -> None:
         self._ex = ex
         self._run = run
+        # The last leg attempt's failure reason, for the wait that may follow
+        # it (ActiveRun.waiting_reason, 0.0.58).
+        self._last_leg_reason: Optional[str] = None
 
     async def send(self, step: CommandStep) -> SendResult:
         ex, run = self._ex, self._run
@@ -587,7 +600,9 @@ class _Effects:
                 return LegResult("failed", "battery_no_path_home")
             if run.gate.paused or run.gate.stopped is not None:
                 return LegResult("failed", "battery_check")
-        return await ex._navigate_in_gait(run, step)
+        result = await ex._navigate_in_gait(run, step)
+        self._last_leg_reason = result.reason
+        return result
 
     def block(self, step: NavStep, reason: str) -> None:
         """Pause the run as blocked at `step` -- synchronously, so the runner's
@@ -603,8 +618,16 @@ class _Effects:
         """The host's wait, which also ends once a step of this run could no
         longer reach the robot (paused, stopped, or no longer the active run)."""
         ex, run = self._ex, self._run
-        return await ex._host.wait_localised(
-            run.owner, timeout_s, lambda: may_continue() and ex.step_may_dispatch(run.owner))
+        # Published while it lasts (0.0.58): the robot stands still, and the
+        # console says what for and until when, instead of only "Running".
+        ex._update(run, waiting_for="position", waiting_reason=self._last_leg_reason,
+                   waiting_until=_iso_plus(ex._clock_iso(), timeout_s))
+        try:
+            return await ex._host.wait_localised(
+                run.owner, timeout_s, lambda: may_continue() and ex.step_may_dispatch(run.owner))
+        finally:
+            # However it ends -- confirmed, timed out, paused, stopped, raised.
+            ex._update(run, waiting_for=None, waiting_reason=None, waiting_until=None)
 
     async def stairs(self, step, resume=None) -> StairsOutcome:
         ex, run = self._ex, self._run

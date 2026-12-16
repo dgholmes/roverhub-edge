@@ -438,6 +438,11 @@ async def test_a_leg_refused_not_localised_waits_for_the_idle_relocalisation_the
         await b.until(lambda: any(e.kind == "alert" and e.reason == "waiting_to_relocalise" for e in b.events))
         assert b.rig.goals() == []          # refused before anything reached Nav2
         assert b.executor.active_run.status == "running"
+        # 0.0.58: the console is told what the robot stands still for.
+        waiting = b.executor.active_run
+        assert waiting.waiting_for == "position"
+        assert waiting.waiting_reason.startswith("REJECTED_NOT_LOCALISED")
+        assert waiting.waiting_until is not None
         assert not b.rig.nav.active          # no goal held: the idle check may run
         assert b.rig.safety.control_owner == OWNER
         b.rig.proc.say(idle_relocalise_line("reseeded", None, (0.0, 0.0, 0.0), (0.18, 0.0, 0.0), 0.93, 0.76, 0))
@@ -449,6 +454,9 @@ async def test_a_leg_refused_not_localised_waits_for_the_idle_relocalisation_the
     assert len(b.rig.goals()) == 1 and len(b.rig.checks()) == 2
     assert [e.reason for e in b.events if e.kind == "alert"] == ["waiting_to_relocalise"]
     assert not any(e.kind == "paused" for e in b.events)
+    # The wait was published, then cleared once the position was confirmed.
+    waits = [st.waiting_for for st in b.states if st is not None]
+    assert "position" in waits and waits[-1] is None
 
 
 async def test_take_control_while_a_leg_waits_for_its_position_pauses_the_run(make_config):
@@ -464,6 +472,9 @@ async def test_take_control_while_a_leg_waits_for_its_position_pauses_the_run(ma
         await b.until(lambda: b.executor.active_run is not None and b.executor.active_run.status == "paused")
         assert b.executor.active_run.paused_for == "operator"
         assert b.rig.safety.control_owner == "operator-2"
+        # A pause ends the wait: a paused run is not "waiting for its position".
+        assert b.executor.active_run.waiting_for is None
+        assert b.executor.active_run.waiting_until is None
         await b.send("STOP_MISSION", "operator-2", {"run_id": RUN})
         await b.until(lambda: b.ended() is not None)
     finally:
