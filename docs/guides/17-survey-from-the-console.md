@@ -560,7 +560,9 @@ nothing, so the robot never frees a recording), `RECORDING_UPLOAD_MBPS` (`0`
 recording is copied only while the robot's uplink is WiFi or wired; on LTE, a
 hotspot or an unknown uplink the copy waits, stops between chunks, and goes on
 when WiFi is back -- the bridge log says `recording upload: waiting -- the
-robot is on LTE` once per change; `true` copies over any uplink).
+robot is on LTE` once per change; copies already on the server are still
+re-checked on any uplink -- one small GET each, no file bytes -- so retention
+can still free them; `true` copies over any uplink).
 
 ### What is kept on the robot
 

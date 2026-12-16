@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -1050,7 +1051,7 @@ async def test_on_lte_nothing_is_copied_and_wifi_resumes_mid_file(tmp_path):
             seen_blocked.set()
         return blocked
 
-    up = uploader(server, tmp_path, paused=paused)
+    up = uploader(server, tmp_path, copy_blocked=paused)
 
     async def release():
         # Release the held chunk only once the watcher has read LTE as a
@@ -1090,4 +1091,92 @@ def test_main_pauses_the_uploader_on_the_uplink():
 
     src = inspect.getsource(main)
     assert "UplinkGate(network_status.report" in src
-    assert "upload_uplink.blocked()" in src
+    assert "copy_blocked=upload_uplink.blocked" in src
+    assert "upload_uplink.blocked()" not in src      # never the whole pause: re-checks go on
+
+
+# ---- on LTE: copies wait, re-checks of copies already on the server go on ----
+
+class _CountingServer(FakeServer):
+    """Counts what the robot sends: request bodies and the request line + headers."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent_bodies = 0
+        self.sent_header_bytes = 0
+
+    def __call__(self, method, url, headers, body, timeout, max_bytes):
+        self.sent_bodies += len(body or b"")
+        self.sent_header_bytes += len(f"{method} {url} HTTP/1.1\r\n") + sum(
+            len(f"{k}: {v}\r\n") for k, v in headers.items())
+        return super().__call__(method, url, headers, body, timeout, max_bytes)
+
+
+async def test_on_lte_a_copied_recording_is_reverified_and_retention_may_free_it_but_nothing_is_copied(tmp_path):
+    server = _CountingServer()
+    done = make_survey(tmp_path, "sv-done")
+    assert upload(server, done) == "copied"
+    doc = marker(done)
+    doc["verified_at"] = time.time() - 7200          # two hours on LTE: too old to free
+    (done / retention.COPIED_FILE).write_text(json.dumps(doc))
+    assert retention.copied_files_to_delete(done) is None
+    new = make_survey(tmp_path, "sv-new")             # waiting to be copied
+    server.calls.clear()
+    server.sent_bodies = 0
+    server.sent_header_bytes = 0
+
+    gate = ru.UplinkGate(lambda: {"in_use": "lte"})
+    up = uploader(server, tmp_path, copy_blocked=gate.blocked)
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(up.run(stop))
+    for _ in range(300):
+        if retention.copied_files_to_delete(done) is not None:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+    assert retention.copied_files_to_delete(done) is not None      # re-verified: retention may free it
+    assert "sv-new" not in server.copies                           # nothing copied
+    assert not (new / retention.COPIED_FILE).exists()
+    assert all(c[0] == "GET" for c in server.calls), server.calls  # only status queries
+    assert server.sent_bodies == 0                                 # no file bytes at all
+    # One GET per copied recording: the request line and headers only.
+    assert server.sent_header_bytes < 300 * len(server.calls)
+
+
+async def test_on_lte_wifi_resumes_copying_promptly(tmp_path):
+    server = FakeServer()
+    d = make_survey(tmp_path)
+    kind = ["lte"]
+    gate = ru.UplinkGate(lambda: {"in_use": kind[0]})
+    up = uploader(server, tmp_path, copy_blocked=gate.blocked)    # interval_s 3600
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(up.run(stop))
+    await asyncio.sleep(0.1)
+    assert "sv-1" not in server.copies
+    kind[0] = "wifi"
+    for _ in range(300):
+        if (d / retention.COPIED_FILE).exists():
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+    assert (d / retention.COPIED_FILE).exists()
+
+
+async def test_other_pauses_still_stop_the_reverify(tmp_path):
+    """Only the uplink lets re-checks through: a survey or mission running
+    (paused()) still holds the whole pass, as before."""
+    server = FakeServer()
+    d = make_survey(tmp_path)
+    assert upload(server, d) == "copied"
+    server.calls.clear()
+    up = uploader(server, tmp_path, paused=lambda: True)
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(up.run(stop))
+    await asyncio.sleep(0.1)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+    assert server.calls == []

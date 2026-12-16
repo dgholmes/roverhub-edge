@@ -1343,13 +1343,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     upload_uplink = UplinkGate(network_status.report, getattr(config, "recording_upload_over_lte", False))
 
     def recording_upload_paused() -> bool:
-        return ((survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)
-                or upload_uplink.blocked())
+        return (survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)
 
     recording_uploader, recording_fetcher = build_recording_upload(
         config, survey_root, recording_upload_paused,
         lambda: survey.active_survey_id() if survey is not None else None,
-        queue_auto=lambda: survey_queue_setting.auto)
+        queue_auto=lambda: survey_queue_setting.auto,
+        # Only the bytes wait on LTE / a hotspot / an unknown uplink: re-checks
+        # of copies already on the server go on, so retention can free them.
+        copy_blocked=upload_uplink.blocked)
     survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map,
                                      recording_fetcher=recording_fetcher, queue=survey_queue_store,
                                      on_interrupted_run=on_interrupted_survey_run)

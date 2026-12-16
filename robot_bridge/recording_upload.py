@@ -56,13 +56,17 @@ RECORDING_UPLOAD=false turns the uploader off (nothing is copied, so
 retention never frees a recording).
 
 NEVER OVER LTE (2026-12-17, the operator's call): a recording is gigabytes,
-and the robot's LTE plan is not for that. main's `paused` also holds while
-the device's uplink (network_status, NetworkReport.in_use) is anything but
-wifi or wired -- lte, hotspot and unknown all wait (UplinkGate) -- so a file
-going up stops between chunks when the robot moves onto LTE and goes on from
-the server's `received` once WiFi is back. RECORDING_UPLOAD_OVER_LTE=true
-allows every uplink. The wait is logged once per change (the registration
-carries no upload status to put it in).
+and the robot's LTE plan is not for that. `copy_blocked` (main hands it
+UplinkGate.blocked) holds while the device's uplink (network_status,
+NetworkReport.in_use) is anything but wifi or wired -- lte, hotspot and
+unknown all wait -- so a file going up stops between chunks when the robot
+moves onto LTE and goes on from the server's `received` once WiFi is back.
+Only the BYTES wait: each pass still re-checks every copy already on the
+server (reverify_marker: one GET /surveys/{id}/recording per recording, no
+request body), so `verified_at` stays fresh and retention can still free
+them on LTE. RECORDING_UPLOAD_OVER_LTE=true allows every uplink. The wait is
+logged once per change (the registration carries no upload status to put it
+in).
 
 THE SURVEY QUEUE (0.0.60): while automatic processing is on, a recording
 that is queued waits for its processing -- process first, upload second
@@ -679,8 +683,14 @@ class RecordingUploader:
                  on_copied: Optional[Callable[[str], None]] = None,
                  skip_survey_s: float = SKIP_SURVEY_S, disk_full_backoff_s: float = DISK_FULL_BACKOFF_S,
                  clock: Callable[[], float] = time.monotonic,
-                 queue_auto: Callable[[], bool] = lambda: True) -> None:
+                 queue_auto: Callable[[], bool] = lambda: True,
+                 copy_blocked: Callable[[], bool] = lambda: False) -> None:
         self.root = Path(root)
+        # The uplink says no file bytes (UplinkGate.blocked: LTE, a hotspot,
+        # unknown). Unlike `paused`, it holds only the copying: the re-check
+        # of copies already on the server (one metadata GET each, no body)
+        # goes on, so retention can still free them.
+        self.copy_blocked = copy_blocked
         # Is the survey queue processing by itself (QueueSetting.auto)? Read
         # in a worker thread on every pass; any error reads as on (the default).
         self.queue_auto = queue_auto
@@ -775,8 +785,14 @@ class RecordingUploader:
                 out[survey.name] = "other_site"
         return out
 
+    def _copy_blocked(self) -> bool:
+        try:
+            return bool(self.copy_blocked())
+        except Exception:  # noqa: BLE001 -- unsure about the uplink means no bytes
+            return True
+
     def _held(self, survey: Path) -> bool:
-        return bool(self.paused()) or self.active() == survey.name
+        return bool(self.paused()) or self._copy_blocked() or self.active() == survey.name
 
     async def _watch(self, survey: Path, halt: threading.Event, stop: asyncio.Event) -> None:
         while not halt.is_set():
@@ -816,8 +832,11 @@ class RecordingUploader:
         # Every marker asked of the server again first: a copy deleted there
         # must neither let retention free the recording nor stop its copy.
         await asyncio.to_thread(self._reverify_all)
+        if self._copy_blocked():
+            # Re-checked on any link; the bytes wait for WiFi or wired.
+            return done
         for survey in await asyncio.to_thread(self._candidates):
-            if stop.is_set() or self.paused():
+            if stop.is_set() or self.paused() or self._copy_blocked():
                 break
             if self.active() == survey.name or self._skip_until.get(survey.name, 0.0) > self.clock():
                 continue
@@ -881,7 +900,17 @@ class RecordingUploader:
             self.last_error = None
             if self.paused():
                 continue
+            if self._copy_blocked():
+                await self._wait_for_uplink(stop)
+                continue
             await self._sleep(stop, self.interval_s)
+
+    async def _wait_for_uplink(self, stop: asyncio.Event) -> None:
+        """Until the uplink allows copying again (then a pass at once) or
+        `interval_s` passes (then a pass re-checks the copies again)."""
+        deadline = self.clock() + self.interval_s
+        while not stop.is_set() and self._copy_blocked() and self.clock() < deadline:
+            await self._sleep(stop, self.pause_poll_s, wake=False)
 
 
 # ---- fetch back --------------------------------------------------------------------------
@@ -1008,7 +1037,8 @@ class RecordingFetcher:
 
 def build_recording_upload(config, survey_root: Path, paused: Callable[[], bool],
                            active: Callable[[], Optional[str]],
-                           queue_auto: Callable[[], bool] = lambda: True):
+                           queue_auto: Callable[[], bool] = lambda: True,
+                           copy_blocked: Callable[[], bool] = lambda: False):
     """(uploader or None, fetcher) for this bridge. The fetcher exists even
     with RECORDING_UPLOAD off: fetching back is the operator asking."""
     client = RecordingClient(config.cloud_api_url, config.cloud_api_key)
@@ -1019,7 +1049,7 @@ def build_recording_upload(config, survey_root: Path, paused: Callable[[], bool]
         return None, fetcher
     uploader = RecordingUploader(Path(survey_root), client, config.robot_id, paused, active,
                                  rate_mbps=getattr(config, "recording_upload_mbps", 0.0),
-                                 queue_auto=queue_auto)
+                                 queue_auto=queue_auto, copy_blocked=copy_blocked)
     return uploader, fetcher
 
 
