@@ -375,7 +375,7 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 # can start in between) -- and _set_site checks it itself (fix round 2).
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
-    "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
+    "DELETE_SURVEY_CAMERAS", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
     # The survey queue (0.0.60): taking a recording first is new work; the
     # setting follows SET_SURVEY_KEEP.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
@@ -1797,7 +1797,7 @@ class CommandSender:
             self._adapter.set_speak_volume(_volume_fraction(params))
         elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY",
                               "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "SKIP_MOVING_SEARCH",
-                              "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE"):
+                              "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE", "DELETE_SURVEY_CAMERAS"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
             # hand with the ordinary controls. START/STOP ack once their work is
             # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
@@ -1891,14 +1891,29 @@ class CommandSender:
                     command.result = took
             elif kind == "STOP_SURVEY":
                 await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
-            elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
+            elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "DELETE_SURVEY_CAMERAS"):
                 # A recording kept on the robot (0.0.29): its KEEP file, or the
-                # recording itself gone with its results kept. The ack's result
-                # is {"survey_id", "keep"} or {"survey_id", "bytes_freed"}.
+                # recording itself gone with its results kept -- or, from
+                # 0.0.62, only its camera video. The ack's result is
+                # {"survey_id", "keep"} or {"survey_id", "bytes_freed"}.
+                # DeleteRecordingParams (0.0.62) carries allow_uncopied; a
+                # device whose shared/ lags reads the old SurveyIdParams, and
+                # then deletes only what the server holds a verified copy of.
                 keep = kind == "SET_SURVEY_KEEP"
-                model = getattr(schema, "SetSurveyKeepParams" if keep else "SurveyIdParams", None)
-                handler = getattr(self._survey, "set_survey_keep" if keep else "delete_recording", None)
+                if keep:
+                    model = getattr(schema, "SetSurveyKeepParams", None)
+                elif kind == "DELETE_SURVEY_CAMERAS":
+                    model = getattr(schema, "DeleteRecordingParams", None)
+                else:
+                    model = getattr(schema, "DeleteRecordingParams", None) or getattr(schema, "SurveyIdParams", None)
+                handler = getattr(self._survey, {"SET_SURVEY_KEEP": "set_survey_keep",
+                                                 "DELETE_SURVEY_RECORDING": "delete_recording",
+                                                 "DELETE_SURVEY_CAMERAS": "delete_cameras"}[kind], None)
                 if model is None or handler is None:
+                    if kind == "DELETE_SURVEY_CAMERAS":
+                        raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                                "than deleting only the camera video (schema 0.0.62) -- "
+                                                "update the device's shared/ to 0.0.62 with update_edge.sh")
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
                                             "than keeping or deleting a recording (schema 0.0.29) -- "
                                             f"{UPDATE_SHARED_0_0_29}")

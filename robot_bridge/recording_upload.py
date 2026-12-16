@@ -401,9 +401,15 @@ def file_hashes(survey: Path, files: Dict[str, Path], halt: Optional[threading.E
 
 
 def marker_matches_disk(survey: Path, files: Dict[str, Path]) -> bool:
-    """RECORDING_COPIED lists exactly these files, with these sizes."""
+    """RECORDING_COPIED lists every one of these files, with these sizes.
+
+    It may list more (0.0.62): a recording whose camera video was deleted on
+    the robot after it was copied (DELETE_SURVEY_CAMERAS) keeps its marker --
+    the server still holds those files, and a complete original is never
+    dropped by the server -- so it is not copied again. A file here that the
+    marker does not list, or at another size, still means "copy again"."""
     copied = _retention().read_copied(survey)
-    if not copied or set(copied) != set(files):
+    if not copied or not files or not set(files) <= set(copied):
         return False
     try:
         return all(copied[rel][0] == path.stat().st_size for rel, path in files.items())
@@ -463,15 +469,20 @@ def reverify_marker(client: "RecordingClient", survey: Path, now: Optional[float
 
 
 def server_confirms(status: Optional[dict], manifest: List[dict]) -> bool:
-    """The server's status says complete, with exactly the manifest's files,
-    each complete with the same size and sha256."""
+    """The server's status says complete, with every one of the manifest's
+    files complete with the same size and sha256 (it may hold more)."""
     if not isinstance(status, dict) or status.get("complete") is not True:
         return False
     files = status.get("files")
     if not isinstance(files, list):
         return False
     by_path = {f.get("path"): f for f in files if isinstance(f, dict)}
-    if set(by_path) != {f["path"] for f in manifest} or len(by_path) != len(files):
+    # The server may hold more than the manifest (0.0.62): since 2026-12-16 a
+    # complete original is never dropped by a smaller manifest, so a robot that
+    # deleted camera video before finishing the copy sends fewer files and the
+    # server keeps the complete ones it had. Only the manifest's files make the
+    # marker, so only they must be complete and equal.
+    if not {f["path"] for f in manifest} <= set(by_path) or len(by_path) != len(files):
         return False
     for entry in manifest:
         theirs = by_path[entry["path"]]

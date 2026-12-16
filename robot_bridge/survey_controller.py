@@ -168,8 +168,17 @@ perception to stop (start.sh takes ~20 s to reach FAST-LIO2; perception looks
 every 2 s). A hold that cannot be written is logged and never fails the
 survey. On a device with no perception the file is written and read by nobody.
 
-GUARDS while recording: past SURVEY_MAX_DURATION_S, or with the disk below
-half of SURVEY_MIN_FREE_GB, the survey is stopped and saved by itself.
+GUARDS while recording: past SURVEY_MAX_DURATION_S the survey is stopped and
+saved by itself, and processed as after Stop & save. Near a full disk (0.0.62)
+it is stopped and saved too, but NOT processed there and then -- processing
+needs room the disk no longer has, and used to end the survey `failed`. It is
+saved and queued (the queue waits for disk), ending `done` with no map and
+`stopped_for` "disk_full". "Near full" is the disk reserve (disk_reserve_gb):
+half of SURVEY_MIN_FREE_GB, at least DISK_RESERVE_FLOOR_GB, plus a minute of
+recording at the survey's own measured rate, so the stop and the map save
+still fit. Every status while recording carries the free space and that
+reserve, for the console's "minutes left". Bag finalisation on a disk this
+full is not hardware-verified.
 
 A BRIDGE RESTART MID-SURVEY never leaves the lidar held. The survey in
 progress is kept in BRIDGE_STATE_DIR/survey-active.json; a bridge that starts
@@ -226,6 +235,12 @@ DETECTION_HELD_STATES = BUSY_STATES
 
 SURVEY_SCRIPTS = ("env.sh", "start.sh", "stop.sh", "status.sh", "camera_bag.sh")
 STATUS_EVERY_S = 1.0
+# The disk reserve (0.0.62): never below this, plus DISK_RESERVE_LEAD_MIN of
+# recording at the measured rate (the time a stop and the map save take).
+DISK_RESERVE_FLOOR_GB = 1.0
+DISK_RESERVE_LEAD_MIN = 1.0
+# The rate is measured only after this much recording.
+DISK_RATE_AFTER_S = 30.0
 # The survey's health (0.0.56, survey_health.py) arrives on the map child's
 # 1 s stats line; none for this long and it is "unknown" (stale), never left
 # reading "ok". A broken survey stays broken: the child may have died of it.
@@ -1082,6 +1097,10 @@ class SurveyController:
         # two can be taken over by a new survey.
         self._run_kind: Optional[str] = None
         self._queue_fields = "queued" in fields and "from_queue" in fields
+        # 0.0.62: the disk's free space and reserve on every status, and why a
+        # survey stopped itself.
+        self._disk_fields = {"disk_free_gb", "disk_reserve_gb", "stopped_for"} <= set(fields)
+        self._stopped_for: Optional[str] = None
         # The processing run that is current: _process's token, its rebuild
         # preview. A run a takeover cancelled is no longer current, and while
         # it unwinds nothing it does may touch the controller's state.
@@ -1579,6 +1598,7 @@ class SurveyController:
             self._params = params
             self._run_kind = None
             self._stop_later = False
+            self._stopped_for = None
             self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
             self._stop_requested = None
             self._started_mono = None
@@ -1842,8 +1862,9 @@ class SurveyController:
     async def _stop_flow(self, save: bool, later: bool = False) -> None:
         params, stamp = self._params, self._stamp
         recorded = self._clock() - self._started_mono if self._started_mono is not None else 0.0
+        stopped = {"stopped_for": self._stopped_for} if self._disk_fields and self._stopped_for else {}
         self._set(state="saving", stage="Saving the map" if save else "Stopping the recording",
-                  elapsed_s=max(0.0, recorded), **self._side("robot"))
+                  elapsed_s=max(0.0, recorded), **self._side("robot"), **stopped)
         self._remember()
         child, self._map_child = self._map_child, None
         if child is not None:
@@ -1889,6 +1910,15 @@ class SurveyController:
                 logger.info("survey %s saved and queued for processing", params.survey_id)
                 return
             logger.error("survey %s: the queue could not take it; processing it now", params.survey_id)
+        elif later and self._stopped_for == "disk_full":
+            # No queue to wait in, and no room to process: saved, kept, and
+            # left for Process again once space is freed (0.0.62) -- never
+            # processed into a certain failure on a full disk.
+            self._forget()
+            self._set(state="done", stage=None, progress=None, map_id=None, **self._side(None))
+            logger.warning("survey %s: stopped on a nearly full disk and saved; process it again once "
+                           "space is freed", params.survey_id)
+            return
         elif later:
             logger.warning("survey %s: Stop & save later, but this bridge has no queue; processing now",
                            params.survey_id)
@@ -2413,11 +2443,26 @@ class SurveyController:
         survey. Returns the ack's result {"survey_id", "bytes_freed"}."""
         import recordings  # imports this module: not at the top
 
+        allow = bool(getattr(params, "allow_uncopied", False))
         async with self._lock:
             freed = await asyncio.to_thread(recordings.delete_recording, self._root, params.survey_id,
-                                            self.active_survey_id())
-        logger.info("survey %s: recording deleted by %s (%.1f MB freed)", params.survey_id, by or "unknown",
-                    freed / 1e6)
+                                            self.active_survey_id(), allow)
+        logger.info("survey %s: recording deleted by %s (%.1f MB freed%s)", params.survey_id, by or "unknown",
+                    freed / 1e6, ", not on the server: confirmed" if allow else "")
+        return {"survey_id": params.survey_id, "bytes_freed": freed}
+
+    async def delete_cameras(self, params, by: Optional[str] = None) -> dict:
+        """DELETE_SURVEY_CAMERAS (0.0.62): only the camera video goes; the
+        lidar bag stays, so the survey can still be processed. Refused like
+        delete_recording. Returns {"survey_id", "bytes_freed"}."""
+        import recordings  # imports this module: not at the top
+
+        allow = bool(getattr(params, "allow_uncopied", False))
+        async with self._lock:
+            freed = await asyncio.to_thread(recordings.delete_cameras, self._root, params.survey_id,
+                                            self.active_survey_id(), allow)
+        logger.info("survey %s: camera video deleted by %s (%.1f MB freed%s)", params.survey_id, by or "unknown",
+                    freed / 1e6, ", not on the server: confirmed" if allow else "")
         return {"survey_id": params.survey_id, "bytes_freed": freed}
 
     # -- the rebuild's preview (0.0.53) --
@@ -2543,24 +2588,48 @@ class SurveyController:
         except Exception:  # noqa: BLE001 -- the health check must never cost the time limit or the disk guard
             logger.exception("survey: the health tick failed")
         outputs = outputs_in(self.survey_dir(self._status.survey_id))
-        self._set(bag_mb=dir_size_mb(outputs.lidar_bag, outputs.camera_bag))
+        bag_mb = dir_size_mb(outputs.lidar_bag, outputs.camera_bag)
+        try:
+            free: Optional[float] = float(self._disk_free_gb(self._root))
+        except (OSError, ValueError, TypeError):
+            free = None
+        reserve = self.disk_reserve_gb(bag_mb, self._status.elapsed_s)
+        disk = ({"disk_free_gb": round(max(0.0, free), 2) if free is not None else None,
+                 "disk_reserve_gb": round(reserve, 2)} if self._disk_fields else {})
+        self._set(bag_mb=bag_mb, **disk)
         if self._stop_requested is not None:
             return
         elapsed = self._status.elapsed_s
         reason = None
+        later = False
         if elapsed >= self._max_duration_s:
             reason = f"the survey reached its time limit ({self._max_duration_s / 60:g} min)"
-        else:
-            try:
-                free = self._disk_free_gb(self._root)
-            except OSError:
-                free = None
-            if free is not None and free < self._min_free_gb / 2:
-                reason = f"the robot's disk is nearly full ({free:.1f} GB free)"
+            self._stopped_for = "time_limit"
+        elif free is not None and free < reserve:
+            reason = (f"the robot's disk is nearly full ({free:.1f} GB free, {reserve:.1f} GB kept for "
+                      "saving); the recording is saved and queued for processing once space is freed")
+            self._stopped_for = "disk_full"
+            later = True
         if reason is not None:
             logger.warning("survey %s: %s; stopping and saving", self._status.survey_id, reason)
             self._stop_requested = True
-            self._task = asyncio.ensure_future(self._stop_flow(True))
+            self._task = asyncio.ensure_future(self._stop_flow(True, later))
+
+    @property
+    def min_free_gb(self) -> float:
+        """SURVEY_MIN_FREE_GB: a new survey is refused below it."""
+        return self._min_free_gb
+
+    def disk_reserve_gb(self, bag_mb: Optional[float] = None, elapsed_s: float = 0.0) -> float:
+        """The free space at which a recording survey stops and saves itself:
+        half of SURVEY_MIN_FREE_GB (the rule before 0.0.62), at least
+        DISK_RESERVE_FLOOR_GB, plus a minute at the survey's measured rate
+        once it has recorded DISK_RATE_AFTER_S. Without a rate, the base."""
+        base = max(DISK_RESERVE_FLOOR_GB, self._min_free_gb / 2)
+        if bag_mb is None or elapsed_s < DISK_RATE_AFTER_S or bag_mb <= 0:
+            return base
+        gb_per_min = bag_mb / 1000.0 / (elapsed_s / 60.0)
+        return base + gb_per_min * DISK_RESERVE_LEAD_MIN
 
     # -- shutdown --
     async def close(self) -> None:

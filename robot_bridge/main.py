@@ -75,7 +75,9 @@ from stairs_nav2 import build_nav2_stairs, choose_stairs
 from stairs_wiring import LatestImu, build_stairs_controller, local_scan_source, make_odometry, resolve_switch_floor
 from voice_lines import VoiceLines
 from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
+from device_storage import StorageReporter, parse_folders
 from recordings import RecordingsWatcher, disk_free_gb
+from recordings import scan as recordings_scan
 from survey_controller import build_survey_controller
 from survey_queue import PAUSED_BY_RESTART, QueueRunner, QueueSetting, QueueStore, bag_bytes, disk_short
 from state_machine import DriveGait
@@ -1325,16 +1327,24 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         recording_uploader = None
     safety.survey_source = lambda: survey is not None and survey.lidar_held
 
-    def on_recordings(kept: list, disk_free_gb) -> None:
+    def on_recordings(kept: list, disk_free_gb, storage=None) -> None:
         connection.recordings = kept
         connection.disk_free_gb = disk_free_gb
+        connection.storage = storage
         publish_registration()
         # A recording appeared, went or changed state: the queue looks again.
         if survey_queue[0] is not None:
             survey_queue[0].poke()
 
     if survey is not None:
-        recordings_watcher = RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings)
+        # What fills the disk (0.0.62, device_storage.py): every survey, the
+        # device's large folders, recording rates and the survey's limits.
+        storage_reporter = StorageReporter(
+            survey.survey_root, parse_folders(config.storage_folders),
+            min_free_gb=survey.min_free_gb, reserve_gb=survey.disk_reserve_gb(),
+            scan_all=lambda root: recordings_scan(root, survey.active_survey_id(), limit=100_000))
+        recordings_watcher = RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings,
+                                               storage=storage_reporter.report)
 
     # Tap-to-walk, behind NAV_ENABLED (default off: nothing here runs and the
     # bridge is unchanged). The link is built unstarted; run() starts it

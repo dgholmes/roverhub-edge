@@ -76,10 +76,18 @@ def test_scan_lists_newest_first_with_sizes_and_flags(tmp_path):
     first, second = listed
     assert first == {"survey_id": "sv-new", "bytes": size_of(new), "has_bag": False, "has_cameras": False,
                      "keep": False, "processing": True, "started_at": "2026-11-20T01:00:00+00:00",
-                     "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
+                     "queue_state": "none", "queued_at": None, "map_id": None, "error": None,
+                     # 0.0.62 (robot storage)
+                     "name": "Office", "site_id": None, "duration_s": None, "cameras": None,
+                     "camera_bytes": 0, "lidar_bytes": 300, "copy_state": "none", "copy_verified_at": None,
+                     "copy_has_cameras": None}
     assert second == {"survey_id": "sv-old", "bytes": size_of(old), "has_bag": True, "has_cameras": True,
                       "keep": True, "processing": False, "started_at": "2026-11-18T01:00:00+00:00",
-                      "queue_state": "none", "queued_at": None, "map_id": None, "error": None}
+                      "queue_state": "none", "queued_at": None, "map_id": None, "error": None,
+                      # 0.0.62 (robot storage)
+                      "name": "Office", "site_id": None, "duration_s": None, "cameras": None,
+                      "camera_bytes": 500, "lidar_bytes": 1300, "copy_state": "none", "copy_verified_at": None,
+                      "copy_has_cameras": None}
 
 
 def test_scan_marks_a_survey_another_process_is_running(tmp_path):
@@ -165,7 +173,8 @@ def test_delete_removes_bag_cameras_map_and_rebuild_but_keeps_results(tmp_path):
     kept = sum((sdir / name).stat().st_size
                for name in ("survey.json", "pipeline/result.json", "pipeline/cloud.pcd"))
 
-    freed = recordings.delete_recording(tmp_path, "sv-1")
+    # Not on the server: confirmed (0.0.62; test_robot_storage has the refusal).
+    freed = recordings.delete_recording(tmp_path, "sv-1", allow_uncopied=True)
 
     for gone in ("bag", "cameras", "front_cameras", "map.pcd", "pipeline/rebuild"):
         assert not (sdir / gone).exists(), gone
@@ -280,7 +289,7 @@ async def test_controller_knows_the_active_survey_and_refuses_deleting_it(rig):
     assert (rig.root / "sv-2").is_dir()
     # another survey's recording may go while this one records
     survey(rig.root, "sv-1")
-    result = await rig.c.delete_recording(schema.SurveyIdParams(survey_id="sv-1"))
+    result = await rig.c.delete_recording(schema.DeleteRecordingParams(survey_id="sv-1", allow_uncopied=True))
     assert result["survey_id"] == "sv-1" and result["bytes_freed"] > 0
     assert (await rig.c.set_survey_keep(schema.SetSurveyKeepParams(survey_id="sv-1", keep=True))
             == {"survey_id": "sv-1", "keep": True})
@@ -449,10 +458,12 @@ def test_main_wires_the_watcher_into_the_registration_the_sender_and_the_loop():
     import main
 
     src = inspect.getsource(main.run)
-    assert "RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings)" in src
+    assert "RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings," in src
+    # 0.0.62: with the storage report, which the registration carries too.
+    assert "storage=storage_reporter.report" in src and "connection.storage = storage" in src
     # a scan that changed sets the registration's fields and sends it again
     assert "connection.recordings = kept" in src and "connection.disk_free_gb = disk_free_gb" in src
-    on_recordings = src[src.index("def on_recordings("):src.index("if survey is not None:\n        recordings_watcher")]
+    on_recordings = src[src.index("def on_recordings("):src.index("storage_reporter = StorageReporter(")]
     assert "publish_registration()" in on_recordings
     # poked after every survey or recording command, and when the survey's state changes
     assert "recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None," in src

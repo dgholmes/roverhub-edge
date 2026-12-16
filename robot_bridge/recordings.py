@@ -26,6 +26,14 @@ rule REPROCESS_SURVEY refuses by. Everything here is stdlib (survey_pipeline's
 package import pulls in neither numpy nor the map tools; the bridge already
 imports it for the pipeline).
 
+From 0.0.62 (robot storage) each recording also carries survey.json's name,
+site, cameras and duration, its camera/lidar split, and the server copy's state
+(`copy_info`, by retention's own rule); DELETE_SURVEY_CAMERAS removes only the
+camera video (`delete_cameras`); and both deletes are refused
+REJECTED_NOT_ON_SERVER for anything the server holds no verified copy of,
+unless the command says the operator confirmed it (allow_uncopied). Rates and
+the disk's breakdown are device_storage.py's.
+
 A survey listed as a "recording" may have no bag any more: retention or a
 delete took it, and its results remain. That is what has_bag says, and why the
 backend refuses REPROCESS_SURVEY for a survey listed without one.
@@ -85,6 +93,78 @@ def _has_cameras(survey: Path) -> bool:
     return (survey / "cameras").exists() or any(p.is_dir() for p in survey.glob("*_cameras"))
 
 
+def camera_parts(survey: Path) -> List[Path]:
+    """The camera video: cameras/ and any *_cameras/ (what DELETE_SURVEY_CAMERAS
+    removes)."""
+    parts = [survey / "cameras"] if (survey / "cameras").exists() or (survey / "cameras").is_symlink() else []
+    return parts + sorted(p for p in survey.glob("*_cameras") if p.is_dir() or p.is_symlink())
+
+
+def _lidar_parts(survey: Path) -> List[Path]:
+    """The lidar: bag/ and the top-level *.pcd (FAST-LIO2's map)."""
+    parts = [survey / "bag"] if (survey / "bag").exists() else []
+    return parts + sorted(p for p in survey.glob("*.pcd") if p.is_file())
+
+
+def _bytes_of(parts: List[Path]) -> int:
+    size = _retention()._size
+    return sum(0 if p.is_symlink() else int(size(p)) for p in parts)
+
+
+def _survey_json(survey: Path) -> dict:
+    try:
+        doc = json.loads((survey / "survey.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+_CAMERA_SETS = ("off", "front", "front+depth")
+
+
+def _text(value, limit: int) -> Optional[str]:
+    return value[:limit] if isinstance(value, str) and value else None
+
+
+def copy_info(survey: Path, now: Optional[float] = None) -> Tuple[str, Optional[str], Optional[bool]]:
+    """(copy_state, copy_verified_at, copy_has_cameras) for KeptRecording.
+
+    "verified" is retention's own rule (copied_files_to_delete: RECORDING_COPIED
+    confirmed by the server within the hour, listing every copied file still
+    here at its size) AND nothing of the recording outside what is copied (a
+    *_cameras/ directory is never sent): deleting the whole recording then loses
+    nothing the server lacks. A marker that fails that is "stale"; no marker,
+    "none". copy_has_cameras: the marker lists camera files (False: a
+    lidar-only copy)."""
+    retention = _retention()
+    listed = retention.read_copied(survey)
+    if not listed:
+        return "none", None, None
+    has_cameras = any(rel.startswith("cameras/") for rel in listed)
+    verified_at: Optional[str] = None
+    try:
+        raw = json.loads((survey / retention.COPIED_FILE).read_text(encoding="utf-8")).get("verified_at")
+        if type(raw) in (int, float):
+            verified_at = datetime.fromtimestamp(float(raw), tz=timezone.utc).isoformat()
+    except (OSError, ValueError, AttributeError, OverflowError):
+        pass
+    covered = retention.copied_files_to_delete(survey, now=now) is not None
+    uncopied_cameras = any(p.is_dir() for p in survey.glob("*_cameras"))
+    return ("verified" if covered and not uncopied_cameras else "stale"), verified_at, has_cameras
+
+
+def _cameras_copied(survey: Path, now: Optional[float] = None) -> bool:
+    """Every camera file still here is in a verified server copy."""
+    retention = _retention()
+    if any(p.is_dir() for p in survey.glob("*_cameras")):
+        return False
+    covered = retention.copied_files_to_delete(survey, now=now)
+    if covered is None:
+        return False
+    cams = [rel for rel in retention.copy_files(survey) if rel.startswith("cameras/")]
+    return all(rel in covered for rel in cams)
+
+
 def _started_at(survey: Path, when: float) -> str:
     try:
         started = json.loads((survey / "survey.json").read_text(encoding="utf-8")).get("started_at")
@@ -138,6 +218,11 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
     for when, name, survey in sorted(held + rest, reverse=True):
         try:
             queue_state, queued_at, map_id, error = _queue_state(root, name)
+            about = _survey_json(survey)
+            copy_state, verified_at, copy_cams = copy_info(survey, now)
+            cameras = about.get("cameras") if about.get("cameras") in _CAMERA_SETS else None
+            elapsed = about.get("elapsed_s")
+            duration = float(elapsed) if type(elapsed) in (int, float) and elapsed >= 0 else None
             out.append({
                 "survey_id": name,
                 "bytes": int(retention._size(survey)),
@@ -150,6 +235,16 @@ def scan(root: Path, active: Optional[str] = None, limit: int = MAX_KEPT_RECORDI
                 "queued_at": queued_at,
                 "map_id": map_id,
                 "error": error,
+                # 0.0.62 (robot storage)
+                "name": _text(about.get("name"), 120),
+                "site_id": _text(about.get("site_id"), 64),
+                "duration_s": duration,
+                "cameras": cameras,
+                "camera_bytes": _bytes_of(camera_parts(survey)),
+                "lidar_bytes": _bytes_of(_lidar_parts(survey)),
+                "copy_state": copy_state,
+                "copy_verified_at": verified_at,
+                "copy_has_cameras": copy_cams,
             })
         except OSError:
             # Gone mid-scan (retention ran): the next scan has the truth.
@@ -205,20 +300,32 @@ def recording_parts(survey: Path) -> List[Path]:
     return sorted(p for p in present if not any(other in p.parents for other in present))
 
 
-def delete_recording(root: Path, survey_id: str, active: Optional[str] = None) -> int:
-    """Remove the survey's recording, keep its results and survey.json, and
-    return the bytes freed (0 when there was nothing left to remove). Refused
-    for `active` and for a survey a pipeline run holds, before anything is
-    touched. Walks and deletes on disk: call it off the event loop."""
-    sdir = _survey_dir(root, survey_id)
+def _refuse_if_busy(sdir: Path, survey_id: str, active: Optional[str], what: str) -> None:
     if survey_id == active or _running(sdir):
         raise SurveyRejected("REJECTED_SURVEY_ACTIVE",
-                             f"survey {survey_id!r} is being recorded or processed -- its recording "
+                             f"survey {survey_id!r} is being recorded or processed -- its {what} "
                              "can be deleted once that is done")
+
+
+def _inside(sdir: Path, part: Path) -> bool:
+    """`part` is in the survey's own directory, as its real path too: a
+    symlinked cameras/ pointing elsewhere is removed as a link, never followed."""
+    try:
+        base = sdir.resolve()
+        target = part.parent.resolve() / part.name
+    except OSError:
+        return False
+    return base == target.parent or base in target.parents
+
+
+def _remove(sdir: Path, survey_id: str, parts: List[Path], what: str) -> int:
     size = _retention()._size
     freed = 0
     failed: List[str] = []
-    for part in recording_parts(sdir):
+    for part in parts:
+        if not _inside(sdir, part):
+            # Never: the parts are built from sdir. A guard, not a path.
+            raise SurveyRejected("REJECTED_INVALID_PARAMS", f"{part} is outside survey {survey_id!r}")
         before = 0 if part.is_symlink() else size(part)
         try:
             if part.is_dir() and not part.is_symlink():
@@ -231,9 +338,43 @@ def delete_recording(root: Path, survey_id: str, active: Optional[str] = None) -
         left = size(part) if part.exists() and not part.is_symlink() else 0
         freed += max(0, before - left)
     if failed:
-        raise OSError(f"could not delete all of survey {survey_id!r}'s recording ({', '.join(failed)}); "
+        raise OSError(f"could not delete all of survey {survey_id!r}'s {what} ({', '.join(failed)}); "
                       f"{freed} bytes were freed")
     return freed
+
+
+def delete_cameras(root: Path, survey_id: str, active: Optional[str] = None, allow_uncopied: bool = False) -> int:
+    """DELETE_SURVEY_CAMERAS (0.0.62): remove only the camera video (cameras/,
+    *_cameras/), keeping the lidar bag, map.pcd, the results and survey.json,
+    so the survey can still be processed. Refused like delete_recording, and
+    REJECTED_NOT_ON_SERVER when a camera file has no verified server copy and
+    `allow_uncopied` is not set. Returns the bytes freed."""
+    sdir = _survey_dir(root, survey_id)
+    _refuse_if_busy(sdir, survey_id, active, "camera video")
+    parts = camera_parts(sdir)
+    if parts and not allow_uncopied and not _cameras_copied(sdir):
+        raise SurveyRejected("REJECTED_NOT_ON_SERVER",
+                             f"survey {survey_id!r}'s camera video is not on the server -- deleting it loses it "
+                             "for good; confirm that to delete it anyway")
+    return _remove(sdir, survey_id, parts, "camera video")
+
+
+def delete_recording(root: Path, survey_id: str, active: Optional[str] = None, allow_uncopied: bool = False) -> int:
+    """Remove the survey's recording, keep its results and survey.json, and
+    return the bytes freed (0 when there was nothing left to remove). Refused
+    for `active` and for a survey a pipeline run holds, before anything is
+    touched -- and (0.0.62) REJECTED_NOT_ON_SERVER when the server holds no
+    verified copy of it (copy_info) unless `allow_uncopied`. Walks and deletes
+    on disk: call it off the event loop."""
+    sdir = _survey_dir(root, survey_id)
+    _refuse_if_busy(sdir, survey_id, active, "recording")
+    parts = recording_parts(sdir)
+    if not allow_uncopied and _retention().recording_present(sdir) and copy_info(sdir)[0] != "verified":
+        raise SurveyRejected("REJECTED_NOT_ON_SERVER",
+                             f"survey {survey_id!r}'s recording is not on the server (or the server has not "
+                             "confirmed its copy within the hour) -- deleting it loses it for good; confirm "
+                             "that to delete it anyway")
+    return _remove(sdir, survey_id, parts, "recording")
 
 
 class RecordingsWatcher:
@@ -244,28 +385,40 @@ class RecordingsWatcher:
     rounded to 0.1 GB, so the bytes a log writes do not re-publish."""
 
     def __init__(self, root: Path, active: Callable[[], Optional[str]],
-                 on_change: Callable[[List[dict], Optional[float]], None],
+                 on_change: Callable[..., None],
                  interval_s: float = RESCAN_EVERY_S,
-                 disk_free: Callable[[Path], float] = disk_free_gb) -> None:
+                 disk_free: Callable[[Path], float] = disk_free_gb,
+                 storage: Optional[Callable[[], Optional[dict]]] = None) -> None:
+        """`storage` (0.0.62): device_storage.StorageReporter.report; with it,
+        `on_change(recordings, disk_free_gb, storage)` -- without, the 0.0.29
+        two-argument call."""
         self._root = Path(root)
         self._active = active
         self._on_change = on_change
         self._interval_s = interval_s
         self._disk_free = disk_free
+        self._storage = storage
         self._wake = asyncio.Event()
-        self._last: Optional[Tuple[List[dict], Optional[float]]] = None
+        self._last: Optional[tuple] = None
 
     def poke(self) -> None:
         """Look again now (on the event loop's thread)."""
         self._wake.set()
 
-    def _scan(self, active: Optional[str]) -> Tuple[List[dict], Optional[float]]:
+    def _scan(self, active: Optional[str]) -> tuple:
         found = scan(self._root, active)
         try:
             free: Optional[float] = round(max(0.0, float(self._disk_free(self._root))), 1)
         except (OSError, ValueError, TypeError):
             free = None
-        return found, free
+        if self._storage is None:
+            return found, free
+        try:
+            storage = self._storage()
+        except Exception:  # noqa: BLE001 -- the breakdown never costs the recordings list
+            logger.exception("recordings: the storage report failed")
+            storage = None
+        return found, free, storage
 
     async def scan_once(self) -> bool:
         """One scan; True when it changed the answer (and on_change ran)."""
@@ -293,5 +446,5 @@ class RecordingsWatcher:
                     waiter.cancel()
 
 
-__all__ = ["MAX_KEPT_RECORDINGS", "RESCAN_EVERY_S", "RecordingsWatcher", "delete_recording", "disk_free_gb",
-           "recording_parts", "scan", "set_keep"]
+__all__ = ["MAX_KEPT_RECORDINGS", "RESCAN_EVERY_S", "RecordingsWatcher", "camera_parts", "copy_info",
+           "delete_cameras", "delete_recording", "disk_free_gb", "recording_parts", "scan", "set_keep"]
