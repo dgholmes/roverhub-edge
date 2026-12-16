@@ -468,6 +468,11 @@ def zones_document(map_id: str, zones: List[dict]) -> bytes:
                 "length_m": stairs.get("length_m"), "lower_floor": stairs.get("lower_floor"),
                 "upper_floor": stairs.get("upper_floor"),
             }
+            if stairs.get("nav_crossing") is True:
+                # 0.0.59: only when on, so every other zones.json is byte for
+                # byte what it was (and hashes as the console's does).
+                entry["stairs"].update(nav_crossing=True, rise_m=stairs.get("rise_m"),
+                                       steps=stairs.get("steps"))
         floor = zone.get("floor")
         if isinstance(floor, int) and not isinstance(floor, bool) and floor != 0:
             # FLOORS (0.0.45): only when not floor 0, so a single-floor map's

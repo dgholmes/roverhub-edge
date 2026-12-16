@@ -795,6 +795,10 @@ def main(argv=None) -> None:
         # The obstacle cloud (OFF unless config/obstacle_cloud.yaml is loaded,
         # i.e. nav.launch.py obstacle_cloud:=true). OBSTACLE_PARAMS above.
         *OBSTACLE_PARAMS.items(),
+        # Short flights (0.0.59, crossing_mask.py): the map's zones.json and
+        # the floor it is on. Empty: no point is ever dropped for a flight.
+        ("crossings_file", ""),
+        ("crossings_floor", 0),
     ])
     cfg = {x.name: x.value for x in p}
     # The mount, live (nav_stack/live_mount.py): the bridge's
@@ -905,6 +909,45 @@ def main(argv=None) -> None:
     import array
     import time
 
+    # ---- short flights: the obstacle cloud drops a reviewed flight's steps ----
+    crossing = None
+    if obstacle is not None and cfg["crossings_file"]:
+        import tf2_ros
+        from rclpy.time import Time
+
+        from nav_stack import crossing_mask
+        tf_buffer = tf2_ros.Buffer()
+        crossing = {"file": crossing_mask.CrossingFile(cfg["crossings_file"], int(cfg["crossings_floor"])),
+                    "tf": tf_buffer, "listener": tf2_ros.TransformListener(tf_buffer, node, spin_thread=True),
+                    "dropped": 0, "reported": 0.0, "Time": Time, "mask": crossing_mask}
+        node.get_logger().info(f"obstacle cloud: short flights from {cfg['crossings_file']} "
+                               f"(floor {cfg['crossings_floor']}) are kept out of it")
+
+    def drop_flight_steps(low, frame_id, floor_z):
+        """The obstacle cloud without a crossable flight's steps (crossing_mask).
+        Any failure -- no map pose yet, no file -- drops nothing."""
+        flights = crossing["file"].flights()
+        if not flights or len(low) == 0:
+            return low
+        m = crossing["mask"]
+        try:
+            t = crossing["tf"].lookup_transform("map", frame_id, crossing["Time"]())
+        except Exception:  # noqa: BLE001 -- no pose: keep every point
+            return low
+        tr, q = t.transform.translation, t.transform.rotation
+        yaw = m.yaw_of((q.x, q.y, q.z, q.w))
+        xy = m.transform_xy(low[:, :2], tr.x, tr.y, yaw)
+        keep = m.keep_points(xy, low[:, 2] - floor_z, (tr.x, tr.y), flights)
+        dropped = int((~keep).sum())
+        if dropped:
+            crossing["dropped"] += dropped
+            now = time.monotonic()
+            if now - crossing["reported"] > 30.0:
+                crossing["reported"] = now
+                node.get_logger().info(f"obstacle cloud: {crossing['dropped']} points on short flights "
+                                       "dropped so far")
+        return low[keep]
+
     rx = {"last": time.monotonic(), "seen": False}
 
     def on_cloud(msg: PointCloud2) -> None:
@@ -955,6 +998,8 @@ def main(argv=None) -> None:
             if now - obstacle["last_floor_at"] <= float(cfg["floor_hold_s"]) else None
         settings = obstacle["settings"]
         low, plane = obstacle_cloud_from(levelled, settings["cfg"], recent)
+        if crossing is not None:
+            low = drop_flight_steps(low, frame_id, settings["floor_z"])
         # How often the floor was found, and where, every 30 s: the first
         # thing to read when the band misbehaves (README, "Before trusting it").
         obstacle["clouds"] += 1

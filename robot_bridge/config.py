@@ -523,6 +523,11 @@ class BridgeConfig:
     # default, so no device climbs until the operator turns it on; while off,
     # every Stairs step is refused as before (stairs_not_supported_by_sdk).
     stairs_enabled: bool = False
+    # Short flights on a route leg (0.0.59, spec 2026-12-16 short flights in
+    # nav): a leg whose plan crosses a reviewed crossing flight is split there
+    # -- Nav2 to the near landing, the flight as a Stairs step, Nav2 on. Off by
+    # default; needs STAIRS_ENABLED too (the flight IS a Stairs step).
+    step_crossing_enabled: bool = False
     # How a staircase is walked: "hybrid" (the default from 2026-12-12) --
     # Nav2 goals on level ground, a line-up before every flight, the stairs
     # controller's straight walk on each flight (stairs_hybrid.py), with
@@ -632,6 +637,8 @@ class BridgeConfig:
         the SDK takes or what makes sense on a flight."""
         if type(self.stairs_enabled) is not bool:
             raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
+        if type(self.step_crossing_enabled) is not bool:
+            raise ValueError(f"STEP_CROSSING_ENABLED must be true or false, got {self.step_crossing_enabled!r}")
         if self.stairs_mode not in ("hybrid", "nav2", "controller"):
             raise ValueError(f"STAIRS_MODE must be hybrid, nav2 or controller, got {self.stairs_mode!r}")
         if not (10 <= self.stairs_speed_ratio <= 100):
@@ -946,6 +953,7 @@ class BridgeConfig:
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
             # Only an explicit "true" turns the stairs controller on.
             stairs_enabled=os.environ.get("STAIRS_ENABLED", "false").strip().lower() == "true",
+            step_crossing_enabled=os.environ.get("STEP_CROSSING_ENABLED", "false").strip().lower() == "true",
             stairs_mode=os.environ.get("STAIRS_MODE", "hybrid").strip().lower() or "hybrid",
             stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
             stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
