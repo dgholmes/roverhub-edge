@@ -294,9 +294,14 @@ TAKEOVER_WAIT_S = 30.0
 # survey asked (spec 6.1), so the run is the one Stop & save would have made.
 QUEUE_PARAM_KEYS = ("survey_id", "name", "floor_index", "map_id", "floor_label", "floor_shape",
                     "cameras", "rebuild", "rebuild_speed")
-# The rebuild's speeds (StartSurveyParams.rebuild_speed, 0.0.63) as ros2 bag
-# play's --rate for the first pass; shared's REBUILD_SPEED_RATES when it has it.
-REBUILD_SPEED_RATES = {"full": 1.0, "half": 0.5}
+# The rebuild's speeds (StartSurveyParams.rebuild_speed, 0.0.63): ros2 bag
+# play's --rate for the first pass, and whether one that falls behind runs once
+# more at half of it. shared's REBUILD_SPEED_PLANS when it has it.
+REBUILD_SPEED_PLANS = {
+    "full": {"rate": 1.0, "retry": False},
+    "half": {"rate": 0.5, "retry": False},
+    "full_then_half": {"rate": 1.0, "retry": True},
+}
 QUEUE_ERROR_MAX = 300
 
 
@@ -348,8 +353,8 @@ class PipelineAdapter:
     async def process_survey(self, survey_dir, params, report, **again):
         """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords, the
         rebuild's `rebuild_watch`, and the survey's own rebuild switch
-        `rebuild_enabled` (0.0.60) and its chosen speed `rebuild_rate` (0.0.63)
-        (survey_pipeline.runner.process_survey)."""
+        `rebuild_enabled` (0.0.60) and its chosen speed `rebuild_rate` and
+        `rebuild_retry` (0.0.63) (survey_pipeline.runner.process_survey)."""
         return await self._module.process_survey(survey_dir, params, report, config=self._config, **again)
 
     @property
@@ -1950,9 +1955,10 @@ class SurveyController:
         if switch is not None and _accepts(pipeline.process_survey, "rebuild_enabled"):
             watch["rebuild_enabled"] = bool(switch)
         # Its chosen speed (StartSurveyParams.rebuild_speed, 0.0.63): the same.
-        rate = self._rebuild_rate(getattr(params, "rebuild_speed", None))
-        if rate is not None and _accepts(pipeline.process_survey, "rebuild_rate"):
-            watch["rebuild_rate"] = rate
+        plan = self._rebuild_plan(getattr(params, "rebuild_speed", None))
+        if (plan is not None and _accepts(pipeline.process_survey, "rebuild_rate")
+                and _accepts(pipeline.process_survey, "rebuild_retry")):
+            watch["rebuild_rate"], watch["rebuild_retry"] = plan
         handed = given if given is not None else params
         try:
             if reprocess:
@@ -2250,12 +2256,13 @@ class SurveyController:
                 self._task = asyncio.ensure_future(
                     self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True, given=given))
 
-    def _rebuild_rate(self, speed) -> Optional[float]:
-        """The first pass's --rate for a chosen rebuild speed (0.0.63), or None
-        to leave the device's SURVEY_REBUILD_RATE (no speed, or one unknown)."""
-        rates = getattr(self._schema, "REBUILD_SPEED_RATES", None) or REBUILD_SPEED_RATES
-        rate = rates.get(speed) if isinstance(speed, str) else None
-        return float(rate) if rate is not None else None
+    def _rebuild_plan(self, speed) -> Optional[tuple]:
+        """(first pass's --rate, retry at half) for a chosen rebuild speed
+        (0.0.63), or None to leave the device's SURVEY_REBUILD_RATE and its
+        retry (no speed, or one unknown)."""
+        plans = getattr(self._schema, "REBUILD_SPEED_PLANS", None) or REBUILD_SPEED_PLANS
+        plan = plans.get(speed) if isinstance(speed, str) else None
+        return (float(plan["rate"]), bool(plan["retry"])) if plan is not None else None
 
     def _merge_pipeline_params(self, params) -> Optional[dict]:
         """REPROCESS_SURVEY's merge fields (0.0.57) for the pipeline, or None for
@@ -2409,7 +2416,7 @@ class SurveyController:
         speed = getattr(params, "rebuild_speed", None)
         if speed is None:
             speed = doc.get("rebuild_speed")
-        if speed in REBUILD_SPEED_RATES and "rebuild_speed" in fields:
+        if speed in REBUILD_SPEED_PLANS and "rebuild_speed" in fields:
             extra["rebuild_speed"] = speed
         return self._schema.StartSurveyParams(
             survey_id=params.survey_id, name=name[:80], floor_index=params.floor_index,

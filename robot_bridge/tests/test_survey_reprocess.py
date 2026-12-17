@@ -217,7 +217,8 @@ async def test_rebuild_from_recording_at_half_speed(rig):
     r = rig()
     recorded(r.root)
     await r.c.reprocess(reprocess_params(rebuild=True, rebuild_speed="half"))
-    assert r.pipeline.kwargs == [{"rebuild": True, "reprocess": True, "rebuild_rate": 0.5}]
+    assert r.pipeline.kwargs == [{"rebuild": True, "reprocess": True,
+                                  "rebuild_rate": 0.5, "rebuild_retry": False}]
 
 
 async def test_process_again_keeps_the_surveys_own_speed_unless_the_command_says(rig):
@@ -225,8 +226,8 @@ async def test_process_again_keeps_the_surveys_own_speed_unless_the_command_says
     recorded(r.root, rebuild_speed="half")
     await r.c.reprocess(reprocess_params())
     assert r.pipeline.kwargs[-1].get("rebuild_rate") == 0.5
-    await r.c.reprocess(reprocess_params(rebuild=True, rebuild_speed="full"))
-    assert r.pipeline.kwargs[-1].get("rebuild_rate") == 1.0
+    await r.c.reprocess(reprocess_params(rebuild=True, rebuild_speed="full_then_half"))
+    assert (r.pipeline.kwargs[-1].get("rebuild_rate"), r.pipeline.kwargs[-1].get("rebuild_retry")) == (1.0, True)
 
 
 async def test_an_unknown_speed_in_survey_json_leaves_the_device_setting(rig):

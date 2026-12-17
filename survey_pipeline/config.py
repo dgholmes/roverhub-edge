@@ -102,7 +102,8 @@ FASTLIO_PARAMS_FILE = "~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.
 class RebuildOptions:
     """The map rebuilt from the recording after Stop & save (rebuild.py).
 
-    `rate` is ros2 bag play's --rate; the one retry runs at half of it. The
+    `rate` is ros2 bag play's --rate; the one retry runs at half of it, unless
+    `retry` is off (a survey that chose one pass, 0.0.63). The
     rebuild is used when FAST-LIO2 published a pose for at least
     `kept_up_ratio` of the bag's lidar scans. `domain_id` is the ROS domain it
     runs in, alone (ROS_LOCALHOST_ONLY=1): NOT 77, which the hand replays on
@@ -122,6 +123,9 @@ class RebuildOptions:
     # survey_map.py and shows the map being remade. SURVEY_REBUILD_PREVIEW=0
     # turns it off -- e.g. to compare kept-up ratios with and without it.
     preview: bool = True
+    # 0.0.63: run a pass that fell behind once more at half the rate. Off for a
+    # survey that chose a single pass ("full" or "half"); never from .env.
+    retry: bool = True
 
     def __post_init__(self) -> None:
         if not 0.05 <= float(self.rate) <= 4.0:

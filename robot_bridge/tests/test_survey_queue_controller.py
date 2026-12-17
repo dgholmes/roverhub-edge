@@ -568,23 +568,28 @@ async def test_start_half_speed_rebuilds_at_half_and_is_kept_in_survey_json(qrig
     await r.c.stop(stop_params("sv-1"))
     await settle(r.c, "done")
     assert r.pipeline.kwargs[0].get("rebuild_rate") == 0.5
+    assert r.pipeline.kwargs[0].get("rebuild_retry") is False
     record = json.loads((r.root / "sv-1" / "survey.json").read_text())
     assert record["rebuild_speed"] == "half"
 
 
-async def test_start_full_speed_says_so_and_no_speed_leaves_the_device_setting(qrig):
+@pytest.mark.parametrize("speed, rate, retry", [("full", 1.0, False), ("full_then_half", 1.0, True)])
+async def test_start_full_speed_once_or_then_half(qrig, speed, rate, retry):
     r = qrig()
-    await r.c.start(start_params(rebuild_speed="full"))
+    await r.c.start(start_params(rebuild_speed=speed))
     await settle(r.c, "recording")
     await r.c.stop(stop_params("sv-1"))
     await settle(r.c, "done")
-    assert r.pipeline.kwargs[0].get("rebuild_rate") == 1.0
-    r2 = qrig()
-    await r2.c.start(start_params(survey_id="sv-2"))
-    await settle(r2.c, "recording")
-    await r2.c.stop(stop_params("sv-2"))
-    await settle(r2.c, "done")
-    assert "rebuild_rate" not in r2.pipeline.kwargs[-1]
+    assert (r.pipeline.kwargs[0].get("rebuild_rate"), r.pipeline.kwargs[0].get("rebuild_retry")) == (rate, retry)
+
+
+async def test_start_without_a_speed_leaves_the_device_setting(qrig):
+    r = qrig()
+    await r.c.start(start_params(survey_id="sv-2"))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-2"))
+    await settle(r.c, "done")
+    assert "rebuild_rate" not in r.pipeline.kwargs[-1] and "rebuild_retry" not in r.pipeline.kwargs[-1]
 
 
 async def test_a_queued_survey_keeps_its_rebuild_speed(qrig):

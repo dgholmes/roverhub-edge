@@ -179,7 +179,8 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          rebuilder=None, rebuild: Optional[bool] = None,
                          reprocess: bool = False, rebuild_watch=None,
                          window=None, rebuild_enabled: Optional[bool] = None,
-                         rebuild_rate: Optional[float] = None) -> PipelineResult:
+                         rebuild_rate: Optional[float] = None,
+                         rebuild_retry: Optional[bool] = None) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
     and the recorders stopped): rebuild the map from the recording (unless
     SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
@@ -215,10 +216,11 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
 
     `rebuild_rate` (0.0.63) is the survey's chosen speed as ros2 bag play's
     --rate for the first pass (StartSurveyParams.rebuild_speed: 1.0 "full",
-    0.5 "half"); the one retry still runs at half of it. None leaves the
-    device's SURVEY_REBUILD_RATE. A rebuild already finished is reused at
-    whatever speed it ran: only a fresh one ("Rebuild from recording") runs at
-    a new speed."""
+    0.5 "half"), and `rebuild_retry` whether a pass that falls behind runs once
+    more at half of it (False for "full" and "half", True for "full_then_half").
+    None leaves the device's SURVEY_REBUILD_RATE and its retry. A rebuild
+    already finished is reused at whatever speed it ran: only a fresh one
+    ("Rebuild from recording") runs at a new speed."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
     plain = _plain(params)
@@ -249,10 +251,14 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
         # The survey's own switch (0.0.60), only where nothing above decided.
         config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild,
                                                                          enabled=bool(rebuild_enabled)))
-    if rebuild_rate is not None and float(rebuild_rate) != float(config.rebuild.rate):
+    if rebuild_rate is not None or rebuild_retry is not None:
         # The survey's chosen speed (0.0.63); RebuildOptions checks the range.
-        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild,
-                                                                         rate=float(rebuild_rate)))
+        speed = {}
+        if rebuild_rate is not None:
+            speed["rate"] = float(rebuild_rate)
+        if rebuild_retry is not None:
+            speed["retry"] = bool(rebuild_retry)
+        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, **speed))
     share, note = 0.0, None
     if config.rebuild.enabled and survey_dir.is_dir():
         share = REBUILD_SHARE
