@@ -1273,6 +1273,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # and at once when a survey or recording command finishes or the survey's
     # state changes; the registration goes out again only when they change.
     recordings_watcher: RecordingsWatcher | None = None
+    storage_reporter: StorageReporter | None = None
     survey_state_seen: list = [None]
     # Each survey's raw recording is copied to the server (recording_upload.py,
     # 2026-12-10): retention frees a recording only once it is copied, and
@@ -1718,6 +1719,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
+        storage_entries=storage_reporter,
         nav_localised_changed=nav_localised.placement,
         site_id=config.site_id,
         restart_bridge=site_restart_seam(site_restart),

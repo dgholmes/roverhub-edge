@@ -23,6 +23,15 @@ here deletes anything: only the survey folder is the bridge's to delete in
 SSH. Sizes are rounded to ROUND_BYTES, so a growing log does not re-send the
 retained registration every scan.
 
+One exception, by the operator's decision (2026-12-17): a folder of kind
+old_tests under the bridge user's home (~/bags by default) is `deletable`. Its
+largest top-level entries are listed, and DELETE_STORAGE_ENTRY removes one of
+them (`delete_entry`): a plain name at the top of that folder only, never a
+link, never one changed in the last ENTRY_BUSY_S (a recorder may still be
+writing it), never one holding the survey folder. Nothing in those folders is
+ever copied to the server, so a delete is final; the console says so and asks
+for the name first.
+
 Blocking (it walks the disk): call `report` off the event loop.
 """
 from __future__ import annotations
@@ -30,6 +39,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat as _stat
 import statistics
 import time
 from pathlib import Path
@@ -51,6 +61,16 @@ FOLDER_SCAN_EVERY_S = 1800.0
 # whose shared/ lags must still start.
 MAX_STORAGE_FOLDERS = 12
 FOLDER_KINDS = ("old_tests", "logs", "system", "other")
+# shared/schemas/bridge_status.MAX_STORAGE_ENTRIES.
+MAX_STORAGE_ENTRIES = 50
+# An entry changed this recently is refused: it may still be being written.
+ENTRY_BUSY_S = 600.0
+# The only kind whose entries the console may delete, and only under home.
+DELETABLE_KINDS = ("old_tests",)
+
+
+class StorageRejected(Exception):
+    """A refused DELETE_STORAGE_ENTRY; str() is "REJECTED_...: why"."""
 
 # (key, kind, path) -- `~` is the bridge user's home. A missing folder is left out.
 DEFAULT_FOLDERS: Tuple[Tuple[str, str, str], ...] = (
@@ -114,6 +134,37 @@ def walk_size(path: Path) -> Tuple[int, bool]:
     return total, partial
 
 
+def _newest_mtime(path: Path) -> float:
+    """The newest mtime of `path` and anything under it, not following links."""
+    newest = os.lstat(path).st_mtime
+    if path.is_dir() and not path.is_symlink():
+        for base, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    newest = max(newest, os.lstat(os.path.join(base, name)).st_mtime)
+                except OSError:
+                    pass
+    return newest
+
+
+def _entry_size(path: Path, walk: Callable[[Path], Tuple[int, bool]]) -> int:
+    if path.is_dir() and not path.is_symlink():
+        return walk(path)[0]
+    return os.lstat(path).st_size
+
+
+def plain_entry_name(name: str) -> bool:
+    """A name that can only be an entry at the top of its folder."""
+    return (bool(name) and name not in (".", "..") and not name.startswith(".")
+            and "/" not in name and "\\" not in name and "\0" not in name)
+
+
+def _iso_minute(ts: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, tz=timezone.utc).replace(second=0, microsecond=0).isoformat()
+
+
 def rates(recs: Iterable[dict]) -> dict:
     """RecordingRates from recordings (KeptRecording dicts): the median of
     lidar_bytes / duration over those with a bag, and of camera_bytes /
@@ -149,7 +200,9 @@ class StorageReporter:
                  folder_every_s: float = FOLDER_SCAN_EVERY_S,
                  clock: Callable[[], float] = time.monotonic,
                  disk_usage: Callable[[Path], Tuple[int, int, int]] = shutil.disk_usage,
-                 walk: Callable[[Path], Tuple[int, bool]] = walk_size) -> None:
+                 walk: Callable[[Path], Tuple[int, bool]] = walk_size,
+                 home: Optional[Path] = None,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         self._root = Path(root)
         self._folders = folders
         self._min_free_gb = min_free_gb
@@ -159,12 +212,92 @@ class StorageReporter:
         self._clock = clock
         self._disk_usage = disk_usage
         self._walk = walk
+        self._home = home
+        self._wall_clock = wall_clock
         self._folder_cache: Optional[List[dict]] = None
         self._folder_at = 0.0
 
     def refresh_folders(self) -> None:
         """Walk the folders again at the next report (after a delete)."""
         self._folder_cache = None
+
+    def _home_real(self) -> Optional[Path]:
+        try:
+            return (self._home or Path.home()).resolve()
+        except (OSError, RuntimeError):
+            return None
+
+    def _deletable_path(self, kind: str, real: Path) -> bool:
+        """Old tests under the bridge user's home, not holding the survey folder."""
+        home = self._home_real()
+        if kind not in DELETABLE_KINDS or home is None or home not in real.parents:
+            return False
+        root = self._root.resolve() if self._root.exists() else self._root
+        return not (real == root or real in root.parents or root in real.parents)
+
+    def _entries(self, real: Path) -> List[dict]:
+        out: List[dict] = []
+        try:
+            children = list(os.scandir(real))
+        except OSError:
+            return out
+        for child in children:
+            if not plain_entry_name(child.name) or child.is_symlink():
+                continue
+            p = Path(child.path)
+            try:
+                out.append({"name": child.name[:255], "bytes": int(_entry_size(p, self._walk)),
+                            "is_dir": child.is_dir(follow_symlinks=False),
+                            "modified_at": _iso_minute(_newest_mtime(p))})
+            except OSError:
+                continue
+        out.sort(key=lambda e: (-e["bytes"], e["name"]))
+        return out[:MAX_STORAGE_ENTRIES]
+
+    def delete_entry(self, folder_key: str, name: str) -> int:
+        """DELETE_STORAGE_ENTRY: remove `name` at the top of the deletable
+        folder `folder_key`. Returns the bytes freed. Blocking: a worker thread."""
+        if not plain_entry_name(name):
+            raise StorageRejected(f"REJECTED_INVALID_PARAMS: {name!r} is not a plain entry name")
+        found = next(((kind, raw) for key, kind, raw in self._folders if key == folder_key), None)
+        if found is None:
+            raise StorageRejected(f"REJECTED_STORAGE_UNKNOWN: no folder {folder_key!r} on this device")
+        kind, raw = found
+        try:
+            real = Path(os.path.expanduser(raw)).resolve()
+        except OSError as exc:
+            raise StorageRejected(f"REJECTED_STORAGE_UNKNOWN: {raw} cannot be read ({exc})") from exc
+        if not real.is_dir() or not self._deletable_path(kind, real):
+            raise StorageRejected(f"REJECTED_STORAGE_UNKNOWN: {raw} is not a folder the console may delete in")
+        target = real / name
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            raise StorageRejected(f"REJECTED_STORAGE_UNKNOWN: {name!r} is no longer in {raw}") from None
+        except OSError as exc:
+            raise StorageRejected(f"REJECTED_STORAGE_DELETE_FAILED: {name!r} cannot be read ({exc})") from exc
+        if _stat.S_ISLNK(st.st_mode):
+            raise StorageRejected(f"REJECTED_INVALID_PARAMS: {name!r} is a link; remove it over SSH")
+        if target.parent != real:
+            raise StorageRejected(f"REJECTED_INVALID_PARAMS: {name!r} is not at the top of {raw}")
+        age = self._wall_clock() - _newest_mtime(target)
+        if age < ENTRY_BUSY_S:
+            raise StorageRejected(f"REJECTED_STORAGE_ENTRY_BUSY: {name!r} changed {int(max(0, age))} s ago; "
+                                  "it may still be being written -- try again in 10 minutes")
+        freed = _entry_size(target, self._walk)
+        try:
+            if _stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+        except OSError as exc:
+            self.refresh_folders()
+            raise StorageRejected(f"REJECTED_STORAGE_DELETE_FAILED: {name!r} could not all be deleted "
+                                  f"({exc}); what remains is listed") from exc
+        finally:
+            self.refresh_folders()
+        logger.warning("storage: deleted %s (%d bytes) from %s", name, freed, raw)
+        return int(freed)
 
     def _disk_root(self) -> Path:
         p = self._root
@@ -191,8 +324,10 @@ class StorageReporter:
             if real == root or root in real.parents:
                 continue  # inside the survey folder: the surveys are counted on their own
             size, partial = self._walk(real)
+            deletable = self._deletable_path(kind, real)
             out.append({"key": key, "path": str(path)[:200], "bytes": size, "kind": kind, "partial": partial,
-                        "holds_surveys": real in root.parents})
+                        "holds_surveys": real in root.parents, "deletable": deletable,
+                        "entries": self._entries(real) if deletable else []})
         self._folder_cache = out
         self._folder_at = now
         return out
@@ -219,6 +354,7 @@ class StorageReporter:
             logger.exception("storage: measuring the folders failed")
             measured = []
         folders = [{"key": f["key"], "path": f["path"], "kind": f["kind"], "partial": f["partial"],
+                    "deletable": f.get("deletable", False), "entries": f.get("entries", []),
                     # A folder holding the survey folder (a home directory) does not count the surveys twice.
                     "bytes": _round(max(0, f["bytes"] - everything) if f["holds_surveys"] else f["bytes"])}
                    for f in measured]
@@ -245,5 +381,5 @@ def _hour_stamp() -> str:
     return utc_now().replace(minute=0, second=0, microsecond=0).isoformat()
 
 
-__all__ = ["DEFAULT_FOLDERS", "FALLBACK_CAMERA_GB_PER_MIN", "FALLBACK_LIDAR_GB_PER_MIN", "FOLDER_SCAN_EVERY_S",
+__all__ = ["DEFAULT_FOLDERS", "ENTRY_BUSY_S", "MAX_STORAGE_ENTRIES", "StorageRejected", "plain_entry_name", "FALLBACK_CAMERA_GB_PER_MIN", "FALLBACK_LIDAR_GB_PER_MIN", "FOLDER_SCAN_EVERY_S",
            "ROUND_BYTES", "StorageReporter", "parse_folders", "rates", "walk_size"]

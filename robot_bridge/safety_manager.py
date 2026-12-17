@@ -114,6 +114,8 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     # Deleting only a recording's camera video (0.0.62), likewise.
     "DELETE_SURVEY_CAMERAS",
+    # Deleting an old test recording from ~/bags (0.0.62), likewise.
+    "DELETE_STORAGE_ENTRY",
     # Skipping the search for things that moved (0.0.29) is a person's call
     # about a map, like processing it again.
     "SKIP_MOVING_SEARCH",
@@ -242,6 +244,8 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # refusals (the survey active, an unknown id) are recordings.py's.
 # DELETE_SURVEY_CAMERAS (0.0.62) too: only the camera video goes, with the
 # same refusals, plus REJECTED_NOT_ON_SERVER (recordings.py).
+# DELETE_STORAGE_ENTRY (0.0.62) too: an old test recording in ~/bags goes
+# from the device's disk. Its refusals are device_storage.delete_entry's.
 # USE_NAV_MAP (0.0.29) too: it writes map files and restarts the nav stack,
 # and moves nothing -- manual driving does not use the map. Its refusals (a
 # walk, a run, a survey, nav not installed or not running) are command_sender's
@@ -266,7 +270,7 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # detection.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
-                                   "DELETE_SURVEY_RECORDING", "DELETE_SURVEY_CAMERAS",
+                                   "DELETE_SURVEY_RECORDING", "DELETE_SURVEY_CAMERAS", "DELETE_STORAGE_ENTRY",
                                    "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
                                    "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
                                    "SET_SITE", "SET_DETECTION",
@@ -360,7 +364,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "SET_FLOOR",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
-    "DELETE_SURVEY_CAMERAS",
+    "DELETE_SURVEY_CAMERAS", "DELETE_STORAGE_ENTRY",
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
     # The survey queue's two commands (0.0.60) move nothing.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",

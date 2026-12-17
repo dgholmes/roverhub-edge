@@ -262,7 +262,9 @@ def test_report_totals_every_survey_and_skips_folders_inside_the_survey_root(tmp
     assert out["surveys_count"] == 2
     assert [f["key"] for f in out["folders"]] == ["bags", "logs"]          # inside the root: skipped
     assert out["folders"][0] == {"key": "bags", "path": str(bags), "bytes": 15_000_000_000,
-                                 "kind": "old_tests", "partial": False}
+                                 "kind": "old_tests", "partial": False,
+                                 # Not under the bridge user's home: shown, never deletable.
+                                 "deletable": False, "entries": []}
     assert out["folders"][1]["partial"] is True
     assert out["min_free_gb"] == 2.0 and out["reserve_gb"] == 1.0
     # The folders are cached: walked once until FOLDER_SCAN_EVERY_S passes.

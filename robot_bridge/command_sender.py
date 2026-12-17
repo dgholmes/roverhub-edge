@@ -562,6 +562,7 @@ class CommandSender:
         map_sync=None,
         nav_stuck_policy=None,
         recordings_changed: Optional[Callable[[], None]] = None,
+        storage_entries=None,
         nav_localised_changed: Optional[Callable[[bool], None]] = None,
         site_id: Optional[str] = None,
         restart_bridge: Optional[Callable[[str], None]] = None,
@@ -684,6 +685,9 @@ class CommandSender:
         # the registration's `recordings` follows a Keep or a Delete at once
         # (0.0.29). None: nothing to tell.
         self._recordings_changed = recordings_changed
+        # Robot storage (0.0.62): device_storage.StorageReporter, whose
+        # delete_entry is DELETE_STORAGE_ENTRY's; None: refused unavailable.
+        self._storage_entries = storage_entries
         # What the robot does when a walk gets stuck (0.0.27): an object with
         # `policy` and `set_policy(policy)` (main: the bridge state, which
         # stores it). None with nav off, and SET_NAV_STUCK_POLICY is then
@@ -1811,6 +1815,14 @@ class CommandSender:
                 await self._survey_command(command, params)
             finally:
                 self._tell_recordings_changed()
+        elif command.type == "DELETE_STORAGE_ENTRY":
+            # Robot storage (0.0.62): one old test recording at the top of a
+            # deletable folder (~/bags), by the operator's typed confirmation.
+            # Moves nothing; the refusals are device_storage.delete_entry's.
+            try:
+                command.result = await self._delete_storage_entry(params)
+            finally:
+                self._tell_recordings_changed()
         elif command.type in ("SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"):
             result = await self._calibration_command(command.type, params, command.initiated_by)
             if result is not None:
@@ -1842,6 +1854,23 @@ class CommandSender:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
     # -- surveying and the lidar's calibration (0.0.23) ----------------------
+
+    async def _delete_storage_entry(self, params: dict) -> dict:
+        from shared.schemas import bridge_status as _bridge_status_schema
+        from device_storage import StorageRejected
+
+        model = getattr(_bridge_status_schema, "DeleteStorageEntryParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_STORAGE_UNAVAILABLE: this robot's shared/ is older than deleting "
+                                    "old test recordings (schema 0.0.62) -- update it with update_edge.sh")
+        if self._storage_entries is None:
+            raise SdkExecutionError("REJECTED_STORAGE_UNAVAILABLE: this bridge does not report its storage")
+        valid = _validated(model, params, ())
+        try:
+            freed = await asyncio.to_thread(self._storage_entries.delete_entry, valid.folder_key, valid.name)
+        except StorageRejected as exc:
+            raise SdkExecutionError(str(exc)) from exc
+        return {"folder_key": valid.folder_key, "name": valid.name, "bytes_freed": freed}
 
     async def _survey_command(self, command: Command, params: dict) -> None:
         kind, by = command.type, command.initiated_by
