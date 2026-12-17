@@ -44,7 +44,8 @@ def test_only_old_tests_under_home_are_deletable_and_list_their_entries(tmp_path
     bags = folder(r, "bags")
     assert bags["deletable"] is True
     assert [e["name"] for e in bags["entries"]] == ["rosbag2_a", "test.mcap"]  # largest first, no hidden
-    assert bags["entries"][0] == {"name": "rosbag2_a", "bytes": 300, "is_dir": True,
+    # Reported rounded like the folders (ROUND_BYTES), so a growing bag does not churn the registration.
+    assert bags["entries"][0] == {"name": "rosbag2_a", "bytes": 0, "is_dir": True,
                                   "modified_at": bags["entries"][0]["modified_at"]}
     assert folder(r, "logs")["deletable"] is False and folder(r, "logs")["entries"] == []
     # A folder holding the survey folder (home itself) is never deletable.
@@ -129,3 +130,39 @@ def test_command_sender_dispatches_and_reports_refusals():
     sender._storage_entries = None
     with pytest.raises(cs.SdkExecutionError, match="REJECTED_STORAGE_UNAVAILABLE"):
         asyncio.run(sender._delete_storage_entry({"folder_key": "bags", "name": "x"}))
+
+
+def _real_sender(make_config, storage, sdk_connected=True, battery=80.0, changed=None):
+    from command_sender import CommandSender
+    from safety_manager import SafetyManager
+    from tests.test_recordings import _StubAdapter
+
+    safety = SafetyManager(make_config())
+    sender = CommandSender(_StubAdapter(raise_on_get_state=not sdk_connected), safety, lambda _a: None,
+                           battery_percent_provider=lambda: battery, recordings_changed=changed,
+                           storage_entries=storage)
+    return sender, safety
+
+
+async def test_dispatch_needs_no_control_runs_with_the_link_down_and_refusals_reach_the_ack(make_config, tmp_path):
+    from tests.test_recordings import _cmd
+
+    rep, bags, *_ = make(tmp_path)
+    pokes = []
+    sender, safety = _real_sender(make_config, rep, sdk_connected=False, battery=None,
+                                  changed=lambda: pokes.append(1))
+    safety.acquire_control("operator-1")          # someone else holds control: a setting still goes
+    result = await sender.handle_command(_cmd("DELETE_STORAGE_ENTRY", {"folder_key": "bags", "name": "test.mcap"},
+                                              by="operator-2"))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert result.result == {"folder_key": "bags", "name": "test.mcap", "bytes_freed": 100}
+    assert not (bags / "test.mcap").exists()
+    result = await sender.handle_command(_cmd("DELETE_STORAGE_ENTRY", {"folder_key": "logs", "name": "big.log"}))
+    assert result.current_stage == "execution_failed"
+    assert result.failure_reason.startswith("REJECTED_STORAGE_UNKNOWN")
+    result = await sender.handle_command(_cmd("DELETE_STORAGE_ENTRY", {"folder_key": "bags"}))
+    assert result.failure_reason.startswith("REJECTED_INVALID_PARAMS")
+    assert len(pokes) >= 2
+    result = await sender.handle_command(_cmd("DELETE_STORAGE_ENTRY", {"folder_key": "bags", "name": "x"},
+                                              by="mission:run-1"))
+    assert result.failure_reason.startswith("REJECTED_NOT_ALLOWED_IN_MISSION")

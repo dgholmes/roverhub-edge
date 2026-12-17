@@ -291,7 +291,6 @@ class StorageReporter:
             else:
                 os.unlink(target)
         except OSError as exc:
-            self.refresh_folders()
             raise StorageRejected(f"REJECTED_STORAGE_DELETE_FAILED: {name!r} could not all be deleted "
                                   f"({exc}); what remains is listed") from exc
         finally:
@@ -354,7 +353,9 @@ class StorageReporter:
             logger.exception("storage: measuring the folders failed")
             measured = []
         folders = [{"key": f["key"], "path": f["path"], "kind": f["kind"], "partial": f["partial"],
-                    "deletable": f.get("deletable", False), "entries": f.get("entries", []),
+                    "deletable": f.get("deletable", False),
+                    # Rounded like the folders, so a bag being written does not re-send the registration.
+                    "entries": [{**e, "bytes": _round(e["bytes"])} for e in f.get("entries", [])],
                     # A folder holding the survey folder (a home directory) does not count the surveys twice.
                     "bytes": _round(max(0, f["bytes"] - everything) if f["holds_surveys"] else f["bytes"])}
                    for f in measured]
