@@ -15,7 +15,8 @@ Three readings, all from tools and files the bridge's user may use:
 * **WiFi**: the connected row of ``nmcli dev wifi list --rescan no``. Never a
   rescan: it needs auth and briefly hurts the link.
 * **LTE**, at most every 30 s, from a pluggable reader: ``zte`` (the ZTE
-  dongle's web API, which answers without a login), ``modemmanager``
+  dongle's web API, which answers without a login; since 0.0.61 the same
+  request also carries the modem's monthly data counters), ``modemmanager``
   (``mmcli -m any -J``), ``none``, or ``auto`` (``zte`` when a usb*/wwan*
   default route goes to the LTE_STATUS_URL host, else none).
 
@@ -56,6 +57,11 @@ try:  # 0.0.52 (saved WiFi); a device whose shared/ lags reports these as None
 except ImportError:  # pragma: no cover -- shared/ older than 0.0.52
     RobotWifiKey = SavedWifi = WifiChangeRecord = None
 
+try:  # 0.0.61 (LTE data use); a device whose shared/ lags reports none
+    from shared.schemas.bridge_status import LteDataUse
+except ImportError:  # pragma: no cover -- shared/ older than 0.0.61
+    LteDataUse = None
+
 from robot_network import parse_scan
 
 logger = logging.getLogger(__name__)
@@ -67,8 +73,17 @@ LTE_POLL_INTERVAL_S = 30.0
 ROUTE_ESTIMATE_TARGET = "1.1.1.1"
 LTE_SOURCES = ("zte", "modemmanager", "none", "auto")
 
+# Read-only, and only these fields: never the SIM's IMSI/ICCID, the modem's
+# IMEI or the phone number, which the same endpoint would also hand out.
+# The data counters (0.0.61) ride on the same request rather than a second
+# one: monthly_tx/rx_bytes are this month's upload/download as the modem
+# counts them, data_volume_limit_* the allowance set in the modem's own
+# settings (switch "1" and unit "data" when set), and traffic_clear_date the
+# day of the month it starts counting again.
 ZTE_QUERY = ("/goform/goform_get_cmd_process?isTest=false&multi_data=1"
-             "&cmd=network_type,signalbar,lte_rsrp,lte_rssi,lte_snr,network_provider,ppp_status")
+             "&cmd=network_type,signalbar,lte_rsrp,lte_rssi,lte_snr,network_provider,ppp_status"
+             ",monthly_tx_bytes,monthly_rx_bytes,data_volume_limit_switch,data_volume_limit_size"
+             ",data_volume_limit_unit,traffic_clear_date")
 
 # Interface name prefixes an LTE modem's network device gets (a cdc_ether /
 # RNDIS dongle is usb*, a ModemManager modem's data port wwan*). The lidar's
@@ -160,6 +175,41 @@ def parse_wifi_list(text: str) -> Optional[WifiLink]:
     return None
 
 
+# data_volume_limit_size is "<amount>_<MB per unit>" in the ZTE web UI's own
+# script (1 = MB, 1024 = GB, 1048576 = TB). Not yet seen on hardware --
+# rover-jetson's stick has no limit set -- so anything else is unknown.
+_ZTE_LIMIT_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)_(1|1024|1048576)\s*$")
+
+
+def _zte_limit_bytes(data: dict) -> Optional[int]:
+    if _str_or_none(data.get("data_volume_limit_switch")) != "1":
+        return None
+    if _str_or_none(data.get("data_volume_limit_unit")) != "data":
+        return None  # a time limit, or unread
+    m = _ZTE_LIMIT_SIZE.match(str(data.get("data_volume_limit_size") or ""))
+    if not m:
+        return None
+    limit = int(float(m.group(1)) * int(m.group(2)) * 1024 * 1024)
+    return limit if limit > 0 else None
+
+
+def parse_zte_data_use(data: dict) -> Optional["LteDataUse"]:
+    """This month's data use from the goform reply. None when the reply
+    carries none of it (an older firmware, or a shared/ older than 0.0.61);
+    a blank or unreadable field is None, never zero."""
+    if LteDataUse is None:
+        return None
+    use = LteDataUse(
+        sent_bytes=_int_or_none(data.get("monthly_tx_bytes"), 0),
+        received_bytes=_int_or_none(data.get("monthly_rx_bytes"), 0),
+        limit_bytes=_zte_limit_bytes(data),
+        reset_day=_int_or_none(data.get("traffic_clear_date"), 1, 31),
+    )
+    if use.sent_bytes is None and use.received_bytes is None:
+        return None
+    return use
+
+
 _ZTE_CONNECTED = {"ppp_connected": True, "ipv6_connected": True, "ipv4_ipv6_connected": True}
 
 
@@ -174,6 +224,10 @@ def parse_zte(body: str) -> Optional[LteLink]:
         return None
     ppp = _str_or_none(data.get("ppp_status"))
     connected = None if ppp is None else _ZTE_CONNECTED.get(ppp, False)
+    extra = {}
+    use = parse_zte_data_use(data)
+    if use is not None:
+        extra["data_use"] = use
     return LteLink(
         connected=connected,
         operator=_str_or_none(data.get("network_provider")),
@@ -182,6 +236,7 @@ def parse_zte(body: str) -> Optional[LteLink]:
         rsrp_dbm=_float_or_none(data.get("lte_rsrp")),
         snr_db=_float_or_none(data.get("lte_snr")),
         source="zte",
+        **extra,
     )
 
 
