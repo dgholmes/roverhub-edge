@@ -33,7 +33,7 @@ On the edge device, once:
    | `SURVEY_MIN_FREE_GB` | 2 | Below this a survey is refused; below half of it a recording is stopped and saved |
    | `SURVEY_NAV_YIELD_TIMEOUT_S` | 45 | How long a start waits for the nav stack to let go of the lidar |
    | `SURVEY_REBUILD` | true | Rebuild the map from the recording after Stop & save ("Rebuilding the map from the recording" below). `false` uses the live map, as before 2026-11-19 |
-   | `SURVEY_REBUILD_RATE` | 1.0 | `ros2 bag play --rate` for the rebuild; its one retry runs at half of it |
+   | `SURVEY_REBUILD_RATE` | 1.0 | `ros2 bag play --rate` for the rebuild; its one retry runs at half of it. A survey started with a **Rebuild speed** (schema 0.0.63) uses that instead: full 1.0 once, half 0.5 once, or full then half |
    | `SURVEY_REBUILD_DOMAIN_ID` | 78 | The rebuild's own ROS domain. Not 77: the hand replays use that one |
    | `SURVEY_REBUILD_KEPT_UP` | 0.99 | Poses per lidar scan the rebuild must reach to be used |
    | `SURVEY_REBUILD_TIMEOUT_FACTOR` / `_MARGIN_S` | 1.5 / 180 | One attempt may take factor × the survey's length ÷ rate, plus the margin |
@@ -280,6 +280,23 @@ Measured on rover-jetson 2026-11-19: 13,549 poses for 13,554 scans at rate
 
 The live `map.pcd` is never changed: it stays as the fallback and the
 reference.
+
+**Choosing the rebuild's speed (schema 0.0.63).** The start form's
+**Rebuild speed** has three choices:
+
+| Choice | Passes | Time, against the survey's length |
+|---|---|---|
+| *Full speed* | one at 1× | about 1× |
+| *Half speed* | one at ½× | about 2× |
+| *Full, then half* (the default; as before) | 1×, and ½× if the first falls behind | 1×, up to 3× |
+
+A single pass that falls behind (under 99 % of the scans) leaves the live map,
+with the usual warning. Choose *Half speed* for a long or fast-moving survey,
+where 1× is likely to fall behind and its pass is time lost; *Full speed* when
+time matters more than the rebuild. The choice is kept in `survey.json`, so
+Process again and a queued run rebuild at it; **Rebuild from recording** can
+choose again. A bridge older than 0.0.63 ignores it and uses
+`SURVEY_REBUILD_RATE` with its retry.
 
 **Watching the rebuild (schema 0.0.53).** After a 60-min survey on
 2026-12-15 the operator waited two hours (the first pass fell behind at

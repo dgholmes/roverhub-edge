@@ -319,6 +319,26 @@ def test_behind_once_retries_at_half_the_rate(survey):
     assert any(stage.startswith(STAGE_REBUILD_AGAIN) for stage, _ in seen)
 
 
+def test_a_single_pass_that_falls_behind_is_not_run_again(survey):
+    """retry off (a survey that chose "full" or "half", 0.0.63): one pass, and
+    behind it leaves the live map with the usual warning."""
+    sdir, _ = survey
+    system = FakeSystem(poses=(0.9, 1.0))
+    outcome, seen = _rebuild(sdir, _config(sdir.parent, rate=0.5, retry=False), system)
+    assert outcome.used == "live" and "could not keep up" in outcome.note
+    players = [p for p in system.spawned if p.role == "player"]
+    assert [p.argv[2].rsplit(" ", 1)[1] for p in players] == ["0.5"]
+    assert [a["rate"] for a in outcome.record["attempts"]] == [0.5]
+    assert not any(stage.startswith(STAGE_REBUILD_AGAIN) for stage, _ in seen)
+
+
+def test_a_single_pass_that_keeps_up_is_used(survey):
+    sdir, _ = survey
+    system = FakeSystem(poses=(1.0,))
+    outcome, _ = _rebuild(sdir, _config(sdir.parent, retry=False), system)
+    assert outcome.used == "rebuild" and len(outcome.record["attempts"]) == 1
+
+
 def test_behind_twice_falls_back_to_the_live_map_with_a_warning(survey):
     sdir, _ = survey
     system = FakeSystem(poses=(0.9, 0.95))

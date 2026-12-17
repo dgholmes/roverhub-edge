@@ -136,6 +136,41 @@ def test_rebuild_true_still_wins(survey_root, config_for, monkeypatch):
     assert calls == [True, False]
 
 
+# ---- the rebuild's speed per survey (0.0.63) ---------------------------------------
+
+def _rate_rebuilder(rates):
+    async def rebuilder(survey_dir, plain, config, report, fresh=False, **kw):
+        rates.append((config.rebuild.rate, config.rebuild.retry))
+        return SimpleNamespace(note=None)
+    return rebuilder
+
+
+def test_rebuild_rate_sets_the_first_pass_speed(survey_root, config_for, monkeypatch):
+    from survey_pipeline.config import RebuildOptions
+    _no_child(monkeypatch)
+    rates = []
+    config = config_for("http://127.0.0.1:9", rebuild=RebuildOptions(enabled=True, rate=1.0))
+    params = {"survey_id": "srv-test", "name": "x"}
+    asyncio.run(process_survey(survey_root / "srv-test", params, config=config,
+                               rebuilder=_rate_rebuilder(rates), rebuild_rate=0.5, rebuild_retry=False))
+    asyncio.run(process_survey(survey_root / "srv-test", params, config=config,
+                               rebuilder=_rate_rebuilder(rates), rebuild_rate=1.0, rebuild_retry=True))
+    # None keeps the device's SURVEY_REBUILD_RATE and its retry.
+    asyncio.run(process_survey(survey_root / "srv-test", params, config=config,
+                               rebuilder=_rate_rebuilder(rates), rebuild_rate=None))
+    assert rates == [(0.5, False), (1.0, True), (1.0, True)]
+
+
+def test_rebuild_rate_applies_to_rebuild_from_recording(survey_root, config_for, monkeypatch):
+    _no_child(monkeypatch)
+    rates = []
+    config = config_for("http://127.0.0.1:9")          # the device's rebuild is off
+    asyncio.run(process_survey(survey_root / "srv-test", {"survey_id": "srv-test", "name": "x"},
+                               config=config, rebuilder=_rate_rebuilder(rates), rebuild=True,
+                               reprocess=True, rebuild_rate=0.5, rebuild_retry=False))
+    assert rates == [(0.5, False)]
+
+
 def test_a_cancelled_run_removes_its_running_marker(tmp_path, monkeypatch):
     """A child stopped by a takeover (SIGTERM) never runs its own `with
     retention.Running` exit: the runner removes pipeline/.running for it, so

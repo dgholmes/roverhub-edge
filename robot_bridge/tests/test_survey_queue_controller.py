@@ -688,3 +688,45 @@ async def test_restart_with_a_wrong_typed_queue_file_still_recovers(qrig):
     await r.c.recover()   # must not raise
     assert r.c.state in ("failed", "idle")
     assert r.queue.read("sv-1") is None
+
+
+# ---- the rebuild's speed per survey (0.0.63) ---------------------------------------
+
+async def test_start_half_speed_rebuilds_at_half_and_is_kept_in_survey_json(qrig):
+    r = qrig()
+    await r.c.start(start_params(rebuild_speed="half"))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    assert r.pipeline.kwargs[0].get("rebuild_rate") == 0.5
+    assert r.pipeline.kwargs[0].get("rebuild_retry") is False
+    record = json.loads((r.root / "sv-1" / "survey.json").read_text())
+    assert record["rebuild_speed"] == "half"
+
+
+@pytest.mark.parametrize("speed, rate, retry", [("full", 1.0, False), ("full_then_half", 1.0, True)])
+async def test_start_full_speed_once_or_then_half(qrig, speed, rate, retry):
+    r = qrig()
+    await r.c.start(start_params(rebuild_speed=speed))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    assert (r.pipeline.kwargs[0].get("rebuild_rate"), r.pipeline.kwargs[0].get("rebuild_retry")) == (rate, retry)
+
+
+async def test_start_without_a_speed_leaves_the_device_setting(qrig):
+    r = qrig()
+    await r.c.start(start_params(survey_id="sv-2"))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-2"))
+    await settle(r.c, "done")
+    assert "rebuild_rate" not in r.pipeline.kwargs[-1] and "rebuild_retry" not in r.pipeline.kwargs[-1]
+
+
+async def test_a_queued_survey_keeps_its_rebuild_speed(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1", rebuild_speed="half")
+    assert r.queue.read("sv-1").params["rebuild_speed"] == "half"
+    await r.c.process_queued("sv-1")
+    await settle(r.c, "done")
+    assert r.pipeline.kwargs[0].get("rebuild_rate") == 0.5

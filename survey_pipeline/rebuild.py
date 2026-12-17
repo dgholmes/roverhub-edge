@@ -1157,7 +1157,9 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 _log_line(survey_dir, "the live path broke {} into the survey ({:.0f} m/s and "
                           "never back): rebuilding only the first {:.1f} min ({:,} of {:,} "
                           "scans)".format(cut["at"], cut["speed_mps"], stop_at_s / 60, scans, whole))
-            for number in (1, 2):
+            # One pass, or a second at half the rate (RebuildOptions.retry; a
+            # survey that chose a single pass, 0.0.63, runs only the first).
+            for number in ((1, 2) if options.retry else (1,)):
                 attempt = await run_attempt(plan, options, rate, number, scans, seconds, tell, system,
                                             env=env, clock=clock, recorder_wait_s=recorder_wait_s,
                                             settle_s=settle_s, save=save, poll_s=poll_s, watch=watch,
