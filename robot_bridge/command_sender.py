@@ -375,7 +375,7 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 # can start in between) -- and _set_site checks it itself (fix round 2).
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
-    "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
+    "DELETE_SURVEY_CAMERAS", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
     # The survey queue (0.0.60): taking a recording first is new work; the
     # setting follows SET_SURVEY_KEEP.
     "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE",
@@ -562,6 +562,7 @@ class CommandSender:
         map_sync=None,
         nav_stuck_policy=None,
         recordings_changed: Optional[Callable[[], None]] = None,
+        storage_entries=None,
         nav_localised_changed: Optional[Callable[[bool], None]] = None,
         site_id: Optional[str] = None,
         restart_bridge: Optional[Callable[[str], None]] = None,
@@ -684,6 +685,9 @@ class CommandSender:
         # the registration's `recordings` follows a Keep or a Delete at once
         # (0.0.29). None: nothing to tell.
         self._recordings_changed = recordings_changed
+        # Robot storage (0.0.62): device_storage.StorageReporter, whose
+        # delete_entry is DELETE_STORAGE_ENTRY's; None: refused unavailable.
+        self._storage_entries = storage_entries
         # What the robot does when a walk gets stuck (0.0.27): an object with
         # `policy` and `set_policy(policy)` (main: the bridge state, which
         # stores it). None with nav off, and SET_NAV_STUCK_POLICY is then
@@ -1797,7 +1801,7 @@ class CommandSender:
             self._adapter.set_speak_volume(_volume_fraction(params))
         elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY",
                               "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "SKIP_MOVING_SEARCH",
-                              "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE"):
+                              "PROCESS_SURVEY_NOW", "SET_SURVEY_QUEUE", "DELETE_SURVEY_CAMERAS"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
             # hand with the ordinary controls. START/STOP ack once their work is
             # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
@@ -1809,6 +1813,14 @@ class CommandSender:
             # (survey_queue.QueueRunner) and ack at once too.
             try:
                 await self._survey_command(command, params)
+            finally:
+                self._tell_recordings_changed()
+        elif command.type == "DELETE_STORAGE_ENTRY":
+            # Robot storage (0.0.62): one old test recording at the top of a
+            # deletable folder (~/bags), by the operator's typed confirmation.
+            # Moves nothing; the refusals are device_storage.delete_entry's.
+            try:
+                command.result = await self._delete_storage_entry(params)
             finally:
                 self._tell_recordings_changed()
         elif command.type in ("SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"):
@@ -1842,6 +1854,23 @@ class CommandSender:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
     # -- surveying and the lidar's calibration (0.0.23) ----------------------
+
+    async def _delete_storage_entry(self, params: dict) -> dict:
+        from shared.schemas import bridge_status as _bridge_status_schema
+        from device_storage import StorageRejected
+
+        model = getattr(_bridge_status_schema, "DeleteStorageEntryParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_STORAGE_UNAVAILABLE: this robot's shared/ is older than deleting "
+                                    "old test recordings (schema 0.0.62) -- update it with update_edge.sh")
+        if self._storage_entries is None:
+            raise SdkExecutionError("REJECTED_STORAGE_UNAVAILABLE: this bridge does not report its storage")
+        valid = _validated(model, params, ())
+        try:
+            freed = await asyncio.to_thread(self._storage_entries.delete_entry, valid.folder_key, valid.name)
+        except StorageRejected as exc:
+            raise SdkExecutionError(str(exc)) from exc
+        return {"folder_key": valid.folder_key, "name": valid.name, "bytes_freed": freed}
 
     async def _survey_command(self, command: Command, params: dict) -> None:
         kind, by = command.type, command.initiated_by
@@ -1895,14 +1924,29 @@ class CommandSender:
                 stopped = await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
                 if isinstance(stopped, dict):
                     command.result = stopped
-            elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
+            elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "DELETE_SURVEY_CAMERAS"):
                 # A recording kept on the robot (0.0.29): its KEEP file, or the
-                # recording itself gone with its results kept. The ack's result
-                # is {"survey_id", "keep"} or {"survey_id", "bytes_freed"}.
+                # recording itself gone with its results kept -- or, from
+                # 0.0.62, only its camera video. The ack's result is
+                # {"survey_id", "keep"} or {"survey_id", "bytes_freed"}.
+                # DeleteRecordingParams (0.0.62) carries allow_uncopied; a
+                # device whose shared/ lags reads the old SurveyIdParams, and
+                # then deletes only what the server holds a verified copy of.
                 keep = kind == "SET_SURVEY_KEEP"
-                model = getattr(schema, "SetSurveyKeepParams" if keep else "SurveyIdParams", None)
-                handler = getattr(self._survey, "set_survey_keep" if keep else "delete_recording", None)
+                if keep:
+                    model = getattr(schema, "SetSurveyKeepParams", None)
+                elif kind == "DELETE_SURVEY_CAMERAS":
+                    model = getattr(schema, "DeleteRecordingParams", None)
+                else:
+                    model = getattr(schema, "DeleteRecordingParams", None) or getattr(schema, "SurveyIdParams", None)
+                handler = getattr(self._survey, {"SET_SURVEY_KEEP": "set_survey_keep",
+                                                 "DELETE_SURVEY_RECORDING": "delete_recording",
+                                                 "DELETE_SURVEY_CAMERAS": "delete_cameras"}[kind], None)
                 if model is None or handler is None:
+                    if kind == "DELETE_SURVEY_CAMERAS":
+                        raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                                "than deleting only the camera video (schema 0.0.62) -- "
+                                                "update the device's shared/ to 0.0.62 with update_edge.sh")
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
                                             "than keeping or deleting a recording (schema 0.0.29) -- "
                                             f"{UPDATE_SHARED_0_0_29}")

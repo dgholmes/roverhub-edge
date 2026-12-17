@@ -213,6 +213,10 @@ class ConnectionManager:
         # publish is cheap; main refreshes it every 10 s.
         self.network_source: Optional[Callable[[], Optional[dict]]] = None
         self.disk_free_gb: Optional[float] = None
+        # What fills the disk (0.0.62): DeviceStorage as a dict, set by main's
+        # RecordingsWatcher with device_storage.StorageReporter; None until the
+        # first scan, or on a bridge with no survey controller.
+        self.storage: Optional[dict] = None
         # Whether the survey queue processes waiting recordings by itself
         # (0.0.60), set by main from survey_queue.QueueSetting. None: no
         # queue on this bridge (no survey controller), "say nothing".
@@ -451,6 +455,8 @@ class ConnectionManager:
             # backend whose registration model forbids extras never sees it.
             **({"survey_queue_auto": self.survey_queue_auto} if self.survey_queue_auto is not None else {}),
             **({"survey_queue_blocked": self.survey_queue_blocked} if self.survey_queue_blocked is not None else {}),
+            # What fills the disk (0.0.62). Sent only once measured.
+            **({"storage": self.storage} if self.storage is not None else {}),
             # Whether nav is localised on its map now (0.0.29): the console's
             # "robot placed" row. An older backend ignores it.
             "nav_localised": self.nav_localised if self._config.nav_enabled else None,

@@ -517,6 +517,12 @@ class BridgeConfig:
     # A survey is refused with less than this free on the data disk, and one
     # recording is stopped and saved when it falls below half of it.
     survey_min_free_gb: float = 2.0
+    # Robot storage (0.0.62): the device's large folders the console's Storage
+    # view shows besides the surveys, as `key:kind:path` entries (kind
+    # old_tests, logs, system or other), comma-separated. Empty: ~/bags,
+    # ~/.ros/log, /var/log and /usr (device_storage.DEFAULT_FOLDERS). Only
+    # measured, never deleted from.
+    storage_folders: str = ""
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
     # The processing queue (survey_queue.py, 0.0.60): whether waiting
@@ -961,6 +967,7 @@ class BridgeConfig:
             in ("true", "1", "yes", "on"),
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
+            storage_folders=os.environ.get("STORAGE_FOLDERS", ""),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
             # Anything but an explicit off value keeps the default (on).
             survey_queue_auto=os.environ.get("SURVEY_QUEUE_AUTO", "1").strip().lower()
