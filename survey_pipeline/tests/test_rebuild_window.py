@@ -426,3 +426,13 @@ def test_a_window_is_not_cut_at_the_live_paths_break(survey, monkeypatch):
     assert "cut" not in outcome.record
     assert all("stop_at_s" not in a for a in outcome.record["attempts"])
     assert outcome.used == "rebuild" and outcome.stop is None
+
+
+def test_an_operator_stop_cannot_be_combined_with_a_window(survey):
+    """stop_at_s counts from the recording's start and a window's scans from its own,
+    so the two together are refused before anything is spawned."""
+    sdir, _ = survey
+    system = FakeSystem()
+    with pytest.raises(rebuild.PipelineError, match="cannot be combined"):
+        _rebuild(sdir, _config(sdir.parent), system, window=(5.0, 9.0), params={"stop_at_s": 60.0})
+    assert not system.spawned
