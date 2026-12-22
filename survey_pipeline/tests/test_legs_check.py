@@ -267,6 +267,30 @@ def test_the_pipeline_uses_the_rebuilds_own_comparison(tmp_path):
     assert warning.startswith("The rebuilt map's path and the robot's legs disagree")
 
 
+def test_a_rebuild_that_kept_up_needs_no_live_map(tmp_path):
+    # Stop & save with no live map.pcd (FAST-LIO2 dead at /map_save) goes on
+    # to processing (survey_controller NO_LIVE_MAP): the pipeline's inputs
+    # must then come from the rebuild without looking for the live map.
+    sdir = write_survey(tmp_path)
+    out = sources.rebuild_dir(sdir)
+    out.mkdir(parents=True, exist_ok=True)
+    write_pcd(out / "map.pcd", np.zeros((10, 3)))
+    poses = lio_poses()
+    odom = out / "odometry"
+    odom.mkdir()
+    write_mcap(odom / "odometry_0.mcap", [("/Odometry", "nav_msgs/msg/Odometry", s + 1, odometry_cdr(s, p, q))
+                                          for s, p, q in poses])
+    write_metadata(odom, {"/Odometry": len(poses)})
+    sources.write_record(sdir, {"used": "rebuild", "map": "map.pcd", "odometry": "odometry", "why": "kept up"})
+    (sdir / "map.pcd").unlink()
+    inputs = pipeline.Inputs(sdir)
+    assert inputs.source == "rebuild" and inputs.map_file == out / "map.pcd"
+    # ... and with no rebuild to use, the error names the live map (the recording is kept)
+    sources.write_record(sdir, {"used": "live", "why": "the rebuild could not keep up"})
+    with pytest.raises(Exception, match="map_save"):
+        pipeline.Inputs(sdir)
+
+
 # --------------------------------------------------------------------------
 # as the rebuild's acceptance test
 # --------------------------------------------------------------------------
