@@ -247,6 +247,18 @@ DISK_RATE_AFTER_S = 30.0
 HEALTH_STALE_S = 5.0
 # start.sh waits up to 20 s for /livox/lidar, plus the camera recorder's settle.
 START_TIMEOUT_S = 60.0
+def _rebuild_wanted(params) -> bool:
+    """Whether this survey's map will be rebuilt from its recording: its own
+    switch (StartSurveyParams.rebuild, 0.0.60) when said, else the device's
+    SURVEY_REBUILD, read as survey_pipeline.config reads it (on unless
+    0/false/no/off)."""
+    switch = getattr(params, "rebuild", None)
+    if switch is not None:
+        return bool(switch)
+    raw = os.environ.get("SURVEY_REBUILD", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 # What ScriptRunner.stop answers when stop.sh found no map file (its exit 3).
 NO_LIVE_MAP = "FAST-LIO2 did not save the map (no map file after /map_save)"
 # stop.sh: /map_save (timeout 60) plus ~15 s of stopping.
@@ -1939,7 +1951,7 @@ class SurveyController:
             logger.info("survey %s discarded", params.survey_id)
             return
         self._write_metadata(stopped=True)
-        if problem == NO_LIVE_MAP and self._pipeline is not None and getattr(params, "rebuild", None) is not False:
+        if problem == NO_LIVE_MAP and self._pipeline is not None and _rebuild_wanted(params):
             # The live map is only the fallback: the rebuild makes its own from
             # the recording, which is whole. Until 2026-12-22 this ended the
             # survey `failed`, and those are the very surveys the rebuild is

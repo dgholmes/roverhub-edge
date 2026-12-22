@@ -382,6 +382,15 @@ def test_a_single_pass_that_slides_keeps_its_map(tmp_path):
     assert outcome.warning.startswith("The rebuilt map's path and the robot's legs disagree")
 
 
+def test_the_rebuild_itself_needs_no_live_map(tmp_path):
+    sdir = write_survey(tmp_path)
+    (sdir / "map.pcd").unlink()                    # FAST-LIO2 saved nothing at Stop & save
+    outcome, _ = _rebuild(sdir, _config(tmp_path), PathSystem([lio_poses()]))
+    assert outcome.used == "rebuild" and _record(sdir)["used_attempt"] == 1
+    inputs = pipeline.Inputs(sdir)
+    assert inputs.source == "rebuild" and inputs.map_file.is_file()
+
+
 def test_turned_off_the_first_attempt_that_kept_up_is_used(tmp_path):
     sdir = write_survey(tmp_path)
     system = PathSystem([lio_poses(slide)])

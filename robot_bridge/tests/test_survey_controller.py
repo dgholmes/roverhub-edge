@@ -361,6 +361,17 @@ async def test_a_map_not_saved_with_the_rebuild_switched_off_fails_and_keeps_the
     assert r.pipeline.calls == []
 
 
+async def test_a_map_not_saved_on_a_device_with_the_rebuild_off_fails(rig, monkeypatch):
+    monkeypatch.setenv("SURVEY_REBUILD", "0")
+    r = rig(runner=FakeRunner(stop_problem=sc.NO_LIVE_MAP))
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
+    await settle(r.c, "failed")
+    assert r.pipeline.calls == []
+    assert sc._rebuild_wanted(start_params(rebuild=True)) is True      # the survey's own switch wins
+
+
 async def test_recorders_that_would_not_stop_still_fail_the_survey(rig):
     r = rig(runner=FakeRunner(stop_problem="stopping the recorders failed: boom"))
     await r.c.start(start_params())
