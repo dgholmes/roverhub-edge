@@ -153,6 +153,14 @@ REPEAT_S = 10.0
 # same). A skip that changed nothing is not asked for again: the next
 # failure inside the gap gets the wait.
 SKIP_GAP_S = 2.0
+# The backward step never starts while Nav2's ask is still falling: a failure
+# at 0.3-0.5 m/s is followed by up to 0.5 s of the velocity smoother ramping
+# down (longer for a turn), and a -0.22 m/s step sent into that would be a
+# reversal on a robot still walking forward. The step starts on the first
+# tick with no moving ask (the same "quiet" that "steering again" needs), with
+# the rear clear at THAT moment. An ask that has not gone quiet after
+# STEP_WAIT_S gets no step, only the skip.
+STEP_WAIT_S = 1.5
 
 
 class Escape:
@@ -176,12 +184,14 @@ class Escape:
         """A new goal: no step in progress, counters zeroed. A failure already
         reported is not acted on again."""
         self._until = None
+        self._step_due: Optional[float] = None      # a step waiting for Nav2's ask to go quiet
         self._retry_at: Optional[float] = None
         self._quiet = False
         self.failures = 0           # steering failures seen this goal
         self.with_room = 0          # ... with room to turn, a repeat: the wait kept
         self.quick = 0              # ... with room to turn, the first: retried quickly
         self.steps = 0              # backward steps out
+        self.no_step = 0            # steps not taken: Nav2's ask never went quiet
         self.skips = 0              # waits skipped
         self.kept = 0               # skips not asked: too soon after the last
         self.cut_short = 0          # steps stopped early: rear not clear / Nav2 back
@@ -199,7 +209,8 @@ class Escape:
         falling tail counted: it ramps the last ask down for up to 0.5 s
         after the abort (max_decel 1.0, longer for a turn), so a failure at
         walking speed always "resumed" -- 2026-12-22 16:57, six steps out,
-        five cut short on the first tick, one wait skipped."""
+        five cut short on the first tick, one wait skipped. The step itself
+        waits for that quiet before it starts (STEP_WAIT_S)."""
         skip = False
         if (report is not None and report.captured_at != self._handled_at
                 and now - report.captured_at > FAILURE_FRESH_S):
@@ -211,22 +222,36 @@ class Escape:
                       and report.captured_at - self._last_failure_at < REPEAT_S)
             self._last_failure_at = report.captured_at
             self._retry_at = None
-            if self._until is None:
+            idle = self._until is None and self._step_due is None
+            if idle:
                 self._failure_at, self._quiet = report.captured_at, False
             if not report.boxed_in:
                 if repeat:
                     self.with_room += 1
-                elif self._until is None:
+                elif idle:
                     self._retry_at = report.captured_at + QUICK_RETRY_S
-            elif rear_clear and self._until is None:
-                self._until = now + ESCAPE_S
-                self.steps += 1
-            elif self._until is None:
+            elif rear_clear and idle:
+                self._step_due = report.captured_at
+            elif idle:
                 skip = True
         if nav_resumed_at is None:
             self._quiet = True
         resumed = (self._quiet and nav_resumed_at is not None and self._failure_at is not None
                    and nav_resumed_at > self._failure_at)
+        if self._step_due is not None:
+            if resumed:
+                self._step_due = None                # Nav2 is steering again: nothing to do
+            elif self._quiet:
+                self._step_due = None
+                if rear_clear:
+                    self._until = now + ESCAPE_S
+                    self.steps += 1
+                else:
+                    skip = True                      # the rear closed while it slowed
+            elif now - self._step_due > STEP_WAIT_S:
+                self._step_due = None
+                self.no_step += 1
+                skip = True
         if self._retry_at is not None:
             if resumed:
                 self._retry_at = None
@@ -258,7 +283,7 @@ class Escape:
         if not self.failures:
             return None
         return (f"steering found no move {self.failures} time(s): {self.steps} backward step(s) "
-                f"out ({self.cut_short} cut short), {self.skips} wait(s) skipped "
+                f"out ({self.cut_short} cut short, {self.no_step} not taken), {self.skips} wait(s) skipped "
                 f"({self.quick} a quick retry with room to turn, {self.kept} not asked so soon "
                 f"after the last), {self.with_room} with room to turn (waited)")
 

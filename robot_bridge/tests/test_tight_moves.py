@@ -218,7 +218,7 @@ def test_joy_trim_sends_the_backward_step_open_loop():
 
 from nav_link import SteeringFailureReport  # noqa: E402
 from tight_moves import (ESCAPE_S, FAILURE_FRESH_S, QUICK_RETRY_S, REPEAT_S, SKIP_GAP_S,  # noqa: E402
-                         Escape)
+                         STEP_WAIT_S, Escape)
 from tight_spot import (SKIP_WAIT_MIN, SKIP_WAIT_PULSE_S, SkipWait, is_steering_failure,  # noqa: E402
                         steering_failed_line)
 
@@ -367,20 +367,46 @@ def test_the_step_gives_way_when_nav2_steers_again():
     assert e.update(f, 1.3, True, nav_resumed_at=0.9)[0] is None          # done either way
 
 
-def test_the_smoothers_falling_tail_is_not_nav2_steering_again():
+def test_the_step_waits_until_nav2s_ask_has_gone_quiet():
     # 2026-12-22 16:57:11.555, failed at 0.2 m/s and turning: the asks after
     # it were wz 0.241 (11.83) and 0.041 (12.03), the velocity smoother
-    # ramping down, and the step was cut short on its first tick: 6 steps,
-    # 5 cut short, 1 wait skipped, the other five waited the 5 s.
+    # ramping down. Before: the step was cut short on its first tick by that
+    # tail (6 steps, 5 cut short, 1 wait skipped). Now the tail is neither
+    # "Nav2 steering again" nor a moment to send a reversal into.
     e = Escape()
     f = _fail(1.0)
-    t, sent = 1.0, []
-    while t < 1.0 + ESCAPE_S:
-        sent.append(e.update(f, t, True, nav_resumed_at=t - 0.02))        # a moving sample every tick
+    t = 1.0
+    while t < 1.4:                                                         # the falling tail
+        assert e.update(f, t, True, nav_resumed_at=t - 0.02) == (None, False)
+        assert not e.stepping
         t += 0.05
-    assert all(s == (-REVERSE_STEP_MPS, False) for s in sent)
-    assert e.update(f, 1.0 + ESCAPE_S + 0.01, True) == (None, True)       # the tail has ended: skip
-    assert (e.steps, e.cut_short, e.skips) == (1, 0, 1)
+    start = t
+    while t < start + ESCAPE_S:                                            # quiet: the step
+        assert e.update(f, t, True) == (-REVERSE_STEP_MPS, False)
+        t += 0.05
+    assert e.update(f, start + ESCAPE_S + 0.01, True) == (None, True)
+    assert (e.steps, e.cut_short, e.skips, e.no_step) == (1, 0, 1, 0)
+
+
+def test_no_step_when_the_rear_closes_while_the_robot_slows():
+    e = Escape()
+    f = _fail(1.0)
+    assert e.update(f, 1.0, True, nav_resumed_at=0.98) == (None, False)    # rear clear at the failure
+    assert e.update(f, 1.3, False) == (None, True)                         # quiet, but not clear now
+    assert e.steps == 0 and not e.stepping
+
+
+def test_no_step_when_the_ask_never_goes_quiet():
+    e = Escape()
+    f = _fail(1.0)
+    t, out = 1.0, []
+    while t <= 1.0 + STEP_WAIT_S + 0.1:
+        out.append(e.update(f, t, True, nav_resumed_at=t - 0.02))
+        t += 0.05
+    assert all(vx is None for vx, _ in out)                                # never a reversal
+    skips = [i for i, (_, skip) in enumerate(out) if skip]
+    assert len(skips) == 1 and skips[0] * 0.05 > STEP_WAIT_S - 0.06        # once, when the wait is up
+    assert (e.steps, e.no_step, e.skips) == (0, 1, 1)
 
 
 def test_an_old_failure_is_not_acted_on():
