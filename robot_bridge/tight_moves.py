@@ -136,11 +136,14 @@ ESCAPE_S = 0.6
 # A failure older than this when first seen (one from before the goal, or a
 # tick that came late) is not acted on.
 FAILURE_FRESH_S = 1.0
-# THE QUICK RETRY (2026-12-22). With room to turn, ONE failure used to cost
+# THE QUICK RETRY (2026-12-22; OFF unless NAV_QUICK_RETRY=true -- a policy
+# to try, not a defect fixed; with it off a failure with room to turn keeps
+# the 5 s wait, as before). With room to turn, ONE failure used to cost
 # the tree's whole 5 s wait: in the 17:45 mission 38 s of 102 s with a goal
 # was standing still, 7 of the 11 stops a single failure followed by ~4.5 s
-# of nothing. Nav2's own default tree retries a failed follow at once and
-# waits only when that fails too; this does the same, QUICK_RETRY_S after the
+# of nothing. Nav2's own default tree retries a failed follow at once -- after
+# clearing the local costmap, which this tree does not do -- and waits only
+# when that fails too; this retries without the clear, QUICK_RETRY_S after the
 # failure: the measured stop (0.74-0.89 s) plus a local costmap update or two
 # (5 Hz), so the plan starts from a robot that stands and a map that has seen
 # where it stopped. A failure within REPEAT_S of the one before is the real
@@ -187,7 +190,8 @@ class Escape:
     the backward step to send this tick or None (drive as usual), skip says
     to ask the relay to cut the wait short now."""
 
-    def __init__(self) -> None:
+    def __init__(self, quick_retry: bool = False) -> None:
+        self._quick_retry = quick_retry
         self._handled_at: Optional[float] = None
         self._until: Optional[float] = None
         self._failure_at: Optional[float] = None
@@ -244,7 +248,7 @@ class Escape:
             if idle:
                 self._failure_at, self._quiet = report.captured_at, False
             if not report.boxed_in:
-                if repeat:
+                if repeat or not self._quick_retry:
                     self.with_room += 1
                 elif idle:
                     self._retry_at = report.captured_at + QUICK_RETRY_S

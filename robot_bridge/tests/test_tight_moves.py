@@ -291,9 +291,23 @@ def test_boxed_in_with_something_behind_skips_at_once():
     assert e.steps == 0 and e.skips == 1
 
 
+def test_with_room_to_turn_the_wait_stays():
+    e = Escape()                                     # NAV_QUICK_RETRY off, the default
+    f = _fail(5.0, boxed=False)
+    for i in range(60):
+        assert e.update(f, 5.0 + i * 0.1, True) == (None, False)
+    assert e.with_room == 1 and e.skips == 0
+    assert "with room to turn" in e.summary()
+
+
+def test_the_quick_retry_is_off_unless_asked_for(monkeypatch):
+    import config as bridge_config
+    assert bridge_config.BridgeConfig.__dataclass_fields__["nav_quick_retry"].default is False
+
+
 def test_with_room_to_turn_the_first_failure_is_retried_quickly():
     # 2026-12-22 17:45: 7 of 11 stops were ONE failure and ~4.5 s of standing.
-    e = Escape()
+    e = Escape(quick_retry=True)
     f = _fail(5.0, boxed=False)
     assert e.update(f, 5.0, True) == (None, False)
     assert e.update(f, 5.0 + QUICK_RETRY_S - 0.05, True) == (None, False)   # the robot is still stopping
@@ -304,7 +318,7 @@ def test_with_room_to_turn_the_first_failure_is_retried_quickly():
 
 
 def test_with_room_to_turn_a_repeat_keeps_the_wait():
-    e = Escape()
+    e = Escape(quick_retry=True)
     first = _fail(5.0, boxed=False)
     e.update(first, 5.0, True)
     assert e.update(first, 5.0 + QUICK_RETRY_S, True) == (None, True)
@@ -319,7 +333,7 @@ def test_with_room_to_turn_a_repeat_keeps_the_wait():
 
 
 def test_a_quick_retry_is_dropped_when_nav2_steers_again_by_itself():
-    e = Escape()
+    e = Escape(quick_retry=True)
     f = _fail(5.0, boxed=False)
     e.update(f, 5.0, True, nav_resumed_at=4.95)     # the sample from before the failure
     e.update(f, 5.4, True)                           # quiet
@@ -329,7 +343,7 @@ def test_a_quick_retry_is_dropped_when_nav2_steers_again_by_itself():
 
 
 def test_a_new_goal_from_the_same_spot_is_still_a_repeat():
-    e = Escape()
+    e = Escape(quick_retry=True)
     f = _fail(5.0, boxed=False)
     e.update(f, 5.0, True)
     e.update(f, 5.0 + QUICK_RETRY_S, True)

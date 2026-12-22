@@ -586,6 +586,13 @@ class BridgeConfig:
     # level ground. Off by default (2026-12-15, the operator's call): never run
     # on a robot; NAV_FLIGHT_WALK=true turns it on to test and compare.
     nav_flight_walk: bool = False
+    # NAV_QUICK_RETRY (2026-12-22, tight_moves.Escape THE QUICK RETRY): with
+    # room to turn, the first steering failure is retried after 1.5 s and not
+    # the tree's 5 s. Off by default: never walked, and its premise (that the
+    # retry finds the way clear) is unmeasured -- the tree does not clear the
+    # local costmap, and on 2026-12-22 about half the retries after a FULL
+    # wait failed again. NAV_QUICK_RETRY=true turns it on to test and compare.
+    nav_quick_retry: bool = False
     # FLIGHT CENTRING (stairs_flight_centring.py, 2026-12-14): the controller
     # steers a flight on the local scan's sides (walls, balustrades) as well
     # as odometry, where both sides (or one and the map's width) are seen.
@@ -988,6 +995,7 @@ class BridgeConfig:
             stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
             stairs_flight_centring=os.environ.get("STAIRS_FLIGHT_CENTRING", "false").strip().lower() == "true",
             nav_flight_walk=os.environ.get("NAV_FLIGHT_WALK", "false").strip().lower() == "true",
+            nav_quick_retry=os.environ.get("NAV_QUICK_RETRY", "false").strip().lower() == "true",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_descend_vx=float(os.environ.get("STAIRS_DESCEND_VX", "0.2")),
             stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "0.6")),

@@ -725,6 +725,7 @@ def build_nav_controller(
         # Mission gait control (0.0.50): each non-walk gait's own speed cap.
         gait_caps={"flying_trot": config.nav_trot_max_speed_mps, "rl": config.nav_rl_max_speed_mps,
                    "wheel_loco": config.nav_wheel_max_speed_mps},
+        quick_retry=getattr(config, "nav_quick_retry", False),
     )
     return NavGoalController(
         link, supervisor, drive, safety, drive.joy, on_status,

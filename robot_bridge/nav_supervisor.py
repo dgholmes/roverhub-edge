@@ -576,6 +576,7 @@ class NavSupervisor:
         zone_check: Callable[[float, float], Optional[str]],
         walk_check: bool = True,
         gait_caps: Optional[Mapping[str, float]] = None,
+        quick_retry: bool = False,
     ) -> None:
         if drive.mode != "joy":
             raise ValueError(
@@ -624,7 +625,7 @@ class NavSupervisor:
         # or side-stepping on stairs; yaw swings are a named fall cause).
         # Turns happen on level ground only. Not cleared by arm/disarm.
         self.flight_lock: Optional[tuple] = None
-        self._escape = Escape()
+        self._escape = Escape(quick_retry=quick_retry)
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
