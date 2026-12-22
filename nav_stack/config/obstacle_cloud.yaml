@@ -243,8 +243,8 @@ global_costmap:
       # 4.2 m. True makes Humble read +inf as range_max (3.5 m) minus a hair:
       # the beam clears up to raytrace_max_range and marks nothing, because
       # obstacle_max_range (3.0) is shorter. -inf (too close) is not touched.
-      # The GLOBAL layer only: this decides routes, not stopping. The local
-      # costmap, the collision monitor and the speed cap keep their settings.
+      # The local costmap's front and back do the same since 2026-12-22
+      # (nav2_quad.yaml says why).
       scan_obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
