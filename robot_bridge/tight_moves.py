@@ -157,10 +157,26 @@ SKIP_GAP_S = 2.0
 # at 0.3-0.5 m/s is followed by up to 0.5 s of the velocity smoother ramping
 # down (longer for a turn), and a -0.22 m/s step sent into that would be a
 # reversal on a robot still walking forward. The step starts on the first
-# tick with no moving ask (the same "quiet" that "steering again" needs), with
-# the rear clear at THAT moment. An ask that has not gone quiet after
-# STEP_WAIT_S gets no step, only the skip.
-STEP_WAIT_S = 1.5
+# tick with no moving ask (the same "quiet" that "steering again" needs) AND
+# the robot measured standing, with the rear clear at THAT moment. A zero ask
+# is not a stop: at 45.9 s of the 17:45 mission the ask was 0.000 and the
+# robot still measured 0.454 m/s. Standing is the foot odometry, fresh, under
+# STEP_STILL_MPS / STEP_STILL_RADPS (parked it reads within ~0.01 m/s); a
+# missing or stale measurement is a robot still moving. A robot not quiet and
+# standing after STEP_WAIT_S gets no step, only the skip: the ask's tail (up
+# to 0.5 s) and the measured stop (0.74-0.89 s) fit in it with room.
+STEP_WAIT_S = 2.0
+STEP_STILL_MPS = 0.05
+STEP_STILL_RADPS = 0.1
+
+
+def standing_still(velocity, stale_s: float) -> bool:
+    """Whether a measured body velocity (NavLink.body_velocity: vx, vy, wz,
+    age_s; None when never reported) says the robot stands, now."""
+    if velocity is None or not velocity.age_s <= stale_s:
+        return False
+    return (abs(velocity.vx) < STEP_STILL_MPS and abs(velocity.vy) < STEP_STILL_MPS
+            and abs(velocity.wz) < STEP_STILL_RADPS)
 
 
 class Escape:
@@ -191,7 +207,7 @@ class Escape:
         self.with_room = 0          # ... with room to turn, a repeat: the wait kept
         self.quick = 0              # ... with room to turn, the first: retried quickly
         self.steps = 0              # backward steps out
-        self.no_step = 0            # steps not taken: Nav2's ask never went quiet
+        self.no_step = 0            # steps not taken: never quiet and standing in time
         self.skips = 0              # waits skipped
         self.kept = 0               # skips not asked: too soon after the last
         self.cut_short = 0          # steps stopped early: rear not clear / Nav2 back
@@ -201,8 +217,10 @@ class Escape:
         return self._until is not None
 
     def update(self, report, now: float, rear_clear: bool,
-               nav_resumed_at: Optional[float] = None) -> Tuple[Optional[float], bool]:
-        """`nav_resumed_at`: when Nav2's latest fresh MOVING velocity sample
+               nav_resumed_at: Optional[float] = None, standing: bool = True) -> Tuple[Optional[float], bool]:
+        """`standing`: the robot is measured standing still (standing_still);
+        a step waiting to start waits for it.
+        `nav_resumed_at`: when Nav2's latest fresh MOVING velocity sample
         was captured, if any (None: nothing fresh, or a zero). Nav2 is
         steering again when one is newer than the failure AND it had gone
         quiet in between. Without the second half the velocity smoother's
@@ -241,7 +259,7 @@ class Escape:
         if self._step_due is not None:
             if resumed:
                 self._step_due = None                # Nav2 is steering again: nothing to do
-            elif self._quiet:
+            elif self._quiet and standing:
                 self._step_due = None
                 if rear_clear:
                     self._until = now + ESCAPE_S

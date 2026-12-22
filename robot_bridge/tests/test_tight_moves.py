@@ -8,7 +8,7 @@ import pytest
 import nav_relay_process as relay
 from joy_mapping import REVERSE_STEP_STICK
 from joy_trim import ClosedLoop
-from nav_link import CmdVel, ControllerReport, RearReport
+from nav_link import BodyVelocity, CmdVel, ControllerReport, RearReport
 from test_nav_link import Clock, make, settle
 from test_nav_supervisor import rig  # noqa: F401 -- the fixture
 from tight_moves import (REAR_FRESH_S, REVERSE_ASK_MIN_MPS, REVERSE_PERSIST_S, REVERSE_STEP_MPS,
@@ -218,7 +218,7 @@ def test_joy_trim_sends_the_backward_step_open_loop():
 
 from nav_link import SteeringFailureReport  # noqa: E402
 from tight_moves import (ESCAPE_S, FAILURE_FRESH_S, QUICK_RETRY_S, REPEAT_S, SKIP_GAP_S,  # noqa: E402
-                         STEP_WAIT_S, Escape)
+                         STEP_STILL_MPS, STEP_WAIT_S, Escape, standing_still)
 from tight_spot import (SKIP_WAIT_MIN, SKIP_WAIT_PULSE_S, SkipWait, is_steering_failure,  # noqa: E402
                         steering_failed_line)
 
@@ -388,6 +388,56 @@ def test_the_step_waits_until_nav2s_ask_has_gone_quiet():
     assert (e.steps, e.cut_short, e.skips, e.no_step) == (1, 0, 1, 0)
 
 
+def test_a_zero_ask_is_not_a_stop_the_step_waits_for_the_measured_speed():
+    # 17:45 mission, 45.9 s in: the ask was 0.000 and the robot measured 0.454 m/s.
+    e = Escape()
+    f = _fail(1.0)
+    t = 1.0
+    while t < 1.8:                                                         # quiet, still coasting
+        assert e.update(f, t, True, standing=False) == (None, False)
+        t += 0.05
+    assert e.update(f, t, True, standing=True) == (-REVERSE_STEP_MPS, False)
+    assert e.steps == 1
+
+
+def test_a_robot_that_never_reads_standing_gets_no_step_only_the_skip():
+    e = Escape()
+    f = _fail(1.0)
+    t, out = 1.0, []
+    while t <= 1.0 + STEP_WAIT_S + 0.1:
+        out.append(e.update(f, t, True, standing=False))
+        t += 0.05
+    assert all(vx is None for vx, _ in out) and [skip for _, skip in out].count(True) == 1
+    assert (e.steps, e.no_step) == (0, 1)
+    assert STEP_WAIT_S >= 0.5 + 0.89 + 0.3      # the ask's tail, the worst measured stop, margin
+
+
+def test_standing_is_a_fresh_small_measurement_and_nothing_else():
+    from joy_trim import MEASUREMENT_STALE_S as stale
+    assert standing_still(BodyVelocity(0.01, -0.01, 0.02, age_s=0.05), stale)
+    assert not standing_still(BodyVelocity(0.454, 0.0, 0.0, age_s=0.05), stale)      # coasting
+    assert not standing_still(BodyVelocity(0.0, 0.0, 0.3, age_s=0.05), stale)        # still turning
+    assert not standing_still(BodyVelocity(0.0, STEP_STILL_MPS, 0.0, age_s=0.05), stale)
+    assert not standing_still(None, stale)                                           # missing
+    assert not standing_still(BodyVelocity(0.0, 0.0, 0.0, age_s=stale + 0.01), stale)  # stale
+    assert not standing_still(BodyVelocity(0.0, 0.0, 0.0, age_s=float("nan")), stale)
+
+
+async def test_the_supervisor_takes_no_step_without_a_measured_stop(rig):  # noqa: F811
+    for velocity in (None, BodyVelocity(0.0, 0.0, 0.0, age_s=5.0), BodyVelocity(0.4, 0.0, 0.0, age_s=0.0)):
+        r = rig()
+        r.sup.arm(goal_xy=(10.0, 2.0))
+        if velocity is not None:
+            r.link.body_velocity = lambda now=None, v=velocity: v
+        r.link.last_steering_failure = SteeringFailureReport(True, r.clock())
+        for _ in range(int(ESCAPE_S / 0.1) + 3):
+            r.state.mark_refreshed(r.clock())
+            r.link.last_rear = RearReport(True, r.clock())
+            await r.sup.tick()
+            r.clock.t += 0.1
+        assert not [s for s in r.drive.sets if s[0][0] < 0], velocity
+
+
 def test_no_step_when_the_rear_closes_while_the_robot_slows():
     e = Escape()
     f = _fail(1.0)
@@ -442,6 +492,7 @@ async def test_the_supervisor_steps_out_then_asks_for_the_skip(rig):  # noqa: F8
         return True
 
     r.link.skip_wait = skip_wait
+    r.link.body_velocity = lambda now=None: BodyVelocity(0.0, 0.0, 0.0, age_s=0.0)
     r.link.last_steering_failure = SteeringFailureReport(True, r.clock())
     for _ in range(int(ESCAPE_S / 0.1) + 3):
         r.state.mark_refreshed(r.clock())
@@ -463,6 +514,7 @@ async def test_the_zero_velocity_of_an_abort_does_not_cut_the_step_short(rig):  
         return True
 
     r.link.skip_wait = skip_wait
+    r.link.body_velocity = lambda now=None: BodyVelocity(0.0, 0.0, 0.0, age_s=0.0)
     r.link.last_steering_failure = SteeringFailureReport(True, r.clock())
     for i in range(3):
         r.clock.t += 0.1

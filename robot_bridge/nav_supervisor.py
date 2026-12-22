@@ -95,8 +95,8 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from joy_mapping import JOY_HZ
-from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
-from tight_moves import REAR_FRESH_S, Escape, TightMoves, Turnaround, path_heading_error
+from joy_trim import MEASUREMENT_STALE_S, NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
+from tight_moves import REAR_FRESH_S, Escape, TightMoves, Turnaround, path_heading_error, standing_still
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
@@ -1003,7 +1003,7 @@ class NavSupervisor:
         moving = fresh and any(abs(v) > 1e-3 for v in (sample.vx, sample.vy, sample.wz))
         step, skip = self._escape.update(
             getattr(self._link, "last_steering_failure", None), self._clock(), self._rear_clear(),
-            sample.captured_at if moving else None)
+            sample.captured_at if moving else None, standing=self._standing_still())
         if skip:
             logger.info("steering found no move: asking Nav2 to plan again without its 5 s wait")
             asker = getattr(self._link, "skip_wait", None)
@@ -1155,6 +1155,18 @@ class NavSupervisor:
     def _tight(self) -> bool:
         report = getattr(self._link, "last_controller", None)
         return report is not None and report.tight is True
+
+    def _standing_still(self) -> bool:
+        """The robot is measured standing, now (tight_moves.standing_still);
+        no measurement, or an old one, is not standing."""
+        reader = getattr(self._link, "body_velocity", None)
+        if reader is None:
+            return False
+        try:
+            return standing_still(reader(self._clock()), MEASUREMENT_STALE_S)
+        except Exception:  # noqa: BLE001 -- unknown is not standing
+            logger.exception("measured speed unavailable")
+            return False
 
     def _rear_clear(self) -> bool:
         report = getattr(self._link, "last_rear", None)
