@@ -343,6 +343,21 @@ def test_when_both_slide_the_lesser_is_used_with_a_warning(tmp_path):
     assert outcome.warning.startswith("The rebuilt map's path and the robot's legs disagree")
 
 
+def test_a_single_pass_that_slides_keeps_its_map(tmp_path):
+    # RebuildOptions.retry False (the survey chose one pass, 0.0.63): the
+    # attempt used to be set aside for a second pass that never ran, then
+    # deleted, with rebuild.json still saying "used: rebuild".
+    sdir = write_survey(tmp_path)
+    system = PathSystem([lio_poses(slide)])
+    outcome, _ = _rebuild(sdir, _config(tmp_path, retry=False), system)
+    record = _record(sdir)
+    assert len(record["attempts"]) == 1
+    assert outcome.used == "rebuild" and record["used_attempt"] == 1
+    assert sources.rebuilt_odometry_file(sdir).is_file()            # where the pipeline reads it
+    assert (sources.rebuild_dir(sdir) / sources.REBUILD_MAP).is_file()
+    assert outcome.warning.startswith("The rebuilt map's path and the robot's legs disagree")
+
+
 def test_turned_off_the_first_attempt_that_kept_up_is_used(tmp_path):
     sdir = write_survey(tmp_path)
     system = PathSystem([lio_poses(slide)])

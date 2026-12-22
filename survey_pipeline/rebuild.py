@@ -1227,6 +1227,13 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 if number == 2:
                     break
                 if slipped:
+                    if not options.retry:
+                        # A single pass: nothing follows to clear this map, and
+                        # set aside it would be deleted at the end (finish ->
+                        # discard_aside) while rebuild.json still says "used:
+                        # rebuild" -- the pipeline then fell back to the live
+                        # map without saying so, the whole replay wasted.
+                        break
                     # A slide in the rebuild: keep this attempt aside, try once more slower.
                     legs.stash(number)
                 elif attempt["kept_up"] or not attempt["retry"]:

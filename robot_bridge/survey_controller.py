@@ -247,6 +247,8 @@ DISK_RATE_AFTER_S = 30.0
 HEALTH_STALE_S = 5.0
 # start.sh waits up to 20 s for /livox/lidar, plus the camera recorder's settle.
 START_TIMEOUT_S = 60.0
+# What ScriptRunner.stop answers when stop.sh found no map file (its exit 3).
+NO_LIVE_MAP = "FAST-LIO2 did not save the map (no map file after /map_save)"
 # stop.sh: /map_save (timeout 60) plus ~15 s of stopping.
 STOP_TIMEOUT_S = 120.0
 MAP_CHILD_CLOSE_S = 3.0
@@ -616,7 +618,7 @@ class ScriptRunner:
             rc, out = -1, f"stop.sh did not finish within {STOP_TIMEOUT_S:g} s"
         if save and rc == 3:
             await self.stop(stamp, save=False)
-            return "FAST-LIO2 did not save the map (no map file after /map_save)"
+            return NO_LIVE_MAP
         if rc != 0:
             if save:
                 await self.stop(stamp, save=False)
@@ -1937,6 +1939,15 @@ class SurveyController:
             logger.info("survey %s discarded", params.survey_id)
             return
         self._write_metadata(stopped=True)
+        if problem == NO_LIVE_MAP and self._pipeline is not None and getattr(params, "rebuild", None) is not False:
+            # The live map is only the fallback: the rebuild makes its own from
+            # the recording, which is whole. Until 2026-12-22 this ended the
+            # survey `failed`, and those are the very surveys the rebuild is
+            # for (live FAST-LIO2 starved or dead). If the rebuild does not
+            # keep up either, the pipeline fails saying the live map is missing.
+            logger.warning("survey %s: %s -- carrying on: the map is rebuilt from the recording",
+                           params.survey_id, problem)
+            problem = None
         if problem is not None:
             self._forget()
             self._set(state="failed", stage=None,

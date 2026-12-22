@@ -339,14 +339,35 @@ async def test_discard_deletes_the_recording(rig):
     assert r.pipeline.calls == []
 
 
-async def test_a_map_that_was_not_saved_fails_and_keeps_the_recording(rig):
-    r = rig(runner=FakeRunner(stop_problem="FAST-LIO2 did not save the map (no map file after /map_save)"))
+async def test_a_map_that_was_not_saved_is_rebuilt_from_the_recording(rig):
+    # The live map is the fallback; the rebuild needs only the recording.
+    r = rig(runner=FakeRunner(stop_problem=sc.NO_LIVE_MAP))
     await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
+    await settle(r.c, "done")
+    assert len(r.pipeline.calls) == 1
+    assert (r.root / "sv-1" / "bag").exists() and not r.pause.exists()
+
+
+async def test_a_map_not_saved_with_the_rebuild_switched_off_fails_and_keeps_the_recording(rig):
+    r = rig(runner=FakeRunner(stop_problem=sc.NO_LIVE_MAP))
+    await r.c.start(start_params(rebuild=False))
     await settle(r.c, "recording")
     await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
     await settle(r.c, "failed")
     assert "did not save the map" in r.c.status.error and "kept" in r.c.status.error
     assert (r.root / "sv-1" / "bag").exists() and not r.pause.exists()
+    assert r.pipeline.calls == []
+
+
+async def test_recorders_that_would_not_stop_still_fail_the_survey(rig):
+    r = rig(runner=FakeRunner(stop_problem="stopping the recorders failed: boom"))
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
+    await settle(r.c, "failed")
+    assert r.pipeline.calls == []
 
 
 async def test_no_pipeline_on_the_device_fails_but_keeps_everything(rig):
