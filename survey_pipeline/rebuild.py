@@ -183,7 +183,8 @@ ProgressFn = Callable[[str, float], Awaitable[None]]
 
 class RebuildWatch:
     """What a rebuild tells whoever watches it (WATCHING IT). Every method is
-    a no-op here; the bridge overrides them. None of them may end a rebuild:
+    a no-op here; the bridge overrides them. None of them may fail a rebuild
+    (only attempt_counts can have a first pass stopped early, EarlyStop):
     `_tell_watch` logs and swallows what they raise."""
 
     async def attempt_started(self, info: dict) -> bool:
@@ -198,11 +199,61 @@ class RebuildWatch:
     async def attempt_ended(self, attempt: int) -> None:
         """The attempt's processes are being stopped, however it ended."""
 
+    async def attempt_counts(self, attempt: int) -> Optional[Tuple[int, int]]:
+        """(poses heard, scans played) of the running attempt, from a count
+        that is fresh and old enough to judge; None when there is none (no
+        preview, too early, a stale count). Only an early stop reads it."""
+        return None
+
     async def attempt_finished(self, record: dict) -> None:
         """The attempt's record (rebuild.json's `attempts` entry)."""
 
     async def finished(self, record: dict) -> None:
         """The whole rebuild's record (rebuild.json), fresh or reused."""
+
+
+# STOPPING A PASS EARLY. A first pass that has already missed more scans than
+# the whole recording may miss cannot keep up however the rest goes, and
+# playing it to the end only delays the slower pass. EARLY_STOP_MARGIN times
+# the scans it may miss must be missing (a lag FAST-LIO2 could still work off
+# is not a miss), for EARLY_STOP_HOLD_S, and not shrinking. Only the watch's
+# live count can say so (RebuildWatch.attempt_counts); without one, a pass
+# runs to its end as before. kept_up_ratio itself is not touched.
+EARLY_STOP_MARGIN = 2.0
+EARLY_STOP_HOLD_S = 30.0
+
+
+def beyond_recovery(poses: int, expected: int, scans: int, ratio: float,
+                    margin: float = EARLY_STOP_MARGIN) -> bool:
+    """True when `expected - poses` scans are missing so far and that is more
+    than `margin` times what all `scans` may miss at `ratio`."""
+    if scans <= 0:
+        return False
+    return (int(expected) - int(poses)) > margin * (1.0 - float(ratio)) * int(scans)
+
+
+class EarlyStop:
+    """Whether a running pass should be stopped: `update` with the watch's
+    (poses, expected) and the time, True once it has been beyond recovery for
+    EARLY_STOP_HOLD_S without the gap shrinking."""
+
+    def __init__(self, scans: int, ratio: float) -> None:
+        self.scans, self.ratio = int(scans), float(ratio)
+        self._since: Optional[float] = None
+        self._missing = 0
+        self.last: Optional[Tuple[int, int]] = None
+
+    def update(self, counts: Optional[Tuple[int, int]], now: float) -> bool:
+        if not counts or not beyond_recovery(counts[0], counts[1], self.scans, self.ratio):
+            self._since = None
+            return False
+        self.last = (int(counts[0]), int(counts[1]))
+        missing = self.last[1] - self.last[0]
+        if self._since is None or missing < self._missing:
+            # First seen behind, or catching up: the hold starts again.
+            self._since, self._missing = now, missing
+            return False
+        return now - self._since >= EARLY_STOP_HOLD_S
 
 
 async def _tell_watch(watch: Optional[RebuildWatch], name: str, *args: Any) -> Any:
@@ -745,6 +796,11 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
             played_from = clock()
             play_wall_s = plan.play_wall_s(rate)
             stopped_at_end = False
+            # Only a first pass with a slower one to follow, over the whole
+            # recording, may be stopped early.
+            early = (EarlyStop(scans, options.kept_up_ratio)
+                     if options.retry and number == 1 and stop_at_s is None
+                     and play_wall_s is None else None)
             total_min = max(bag_seconds / 60.0, 0.0)
             await report("{} (0 of {:.0f} min)".format(stage, total_min), lo)
             while True:
@@ -783,6 +839,19 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 played = min(elapsed * rate, bag_seconds) if bag_seconds > 0 else 0.0
                 fraction = played / bag_seconds if bag_seconds > 0 else 0.0
                 await _tell_watch(watch, "attempt_progress", number, played)
+                if early is not None and early.update(
+                        await _tell_watch(watch, "attempt_counts", number), clock()):
+                    system.signal(procs["player"].pid, _sig("SIGINT"))
+                    if not await _wait(procs["player"], PLAYER_STOP_S):
+                        system.signal(procs["player"].pid, _sig("SIGKILL"))
+                        await _wait(procs["player"], 2.0)
+                    heard, expected = early.last
+                    problem = ("the rebuild fell too far behind to keep up ({:,} poses for {:,} "
+                               "scans after {:.0f} min); stopped early".format(
+                                   heard, expected, played / 60.0))
+                    retry = True
+                    record["stopped_early"] = True
+                    break
                 await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
                              lo + (hi - lo) * min(fraction, 1.0))
             if (problem is None and not cut_here and not stopped_at_end

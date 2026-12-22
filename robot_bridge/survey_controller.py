@@ -907,6 +907,18 @@ class RebuildPreview:
     async def attempt_ended(self, attempt: int) -> None:
         await self._close_child()
 
+    async def attempt_counts(self, attempt: int):
+        """(poses, scans played) once the live count is judged (fresh, and
+        REBUILD_JUDGE_AFTER_S in); None before. The rebuild may stop a first
+        pass early on it (survey_pipeline.rebuild.EarlyStop)."""
+        if attempt != self._attempt:
+            return None
+        self._refresh_running()
+        running = next((a for a in self.attempts if a["running"] and a["attempt"] == attempt), None)
+        if running is None or running["kept_up"] is None:
+            return None
+        return running["poses"], running["scans"]
+
     async def attempt_finished(self, record: dict) -> None:
         number = int(record.get("attempt") or 0)
         self._attempt = None if number == self._attempt else self._attempt

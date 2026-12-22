@@ -136,6 +136,7 @@ async def test_poses_against_scans_played_and_whether_it_keeps_up(preview_rig):
     a, = attempts(r)
     assert a["poses"] == 10 and a["scans"] == 10 + int((57.0 - sc.REBUILD_LAG_ALLOWANCE_S) * scan_hz)
     assert a["kept_up"] is None                       # too early to judge
+    assert await watch.attempt_counts(1) is None      # so nothing to stop a pass on
     # ten minutes in, keeping up: 597 s heard, 592 s of scans expected
     await lines(proc, {"stats": {"odometry_count": 10 + 5900}})
     await watch.attempt_progress(1, 600.0)
@@ -144,10 +145,14 @@ async def test_poses_against_scans_played_and_whether_it_keeps_up(preview_rig):
     await lines(proc, {"stats": {"odometry_count": 10 + int(0.972 * 5920)}})
     await watch.attempt_progress(1, 600.0)
     assert attempts(r)[0]["kept_up"] is False
+    # the judged count is what an early stop reads
+    assert await watch.attempt_counts(1) == (attempts(r)[0]["poses"], attempts(r)[0]["scans"])
+    assert await watch.attempt_counts(2) is None
     # a count not heard for a while is not judged
     r.clock.t += sc.REBUILD_STATS_STALE_S + 1
     await watch.attempt_progress(1, 610.0)
     assert attempts(r)[0]["kept_up"] is None
+    assert await watch.attempt_counts(1) is None
     # the numbers reach survey/status on the 1 Hz tick
     r.c._tick()
     published = r.published[-1]

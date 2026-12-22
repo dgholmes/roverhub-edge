@@ -837,3 +837,82 @@ def test_a_stop_past_the_end_keeps_it_all_and_nonsense_is_refused(survey):
 def test_the_cli_reads_stop_times(text, seconds):
     from survey_pipeline.__main__ import _stop_at
     assert _stop_at(text) == seconds
+
+
+# --------------------------------------------------------------------------
+# a first pass that can no longer keep up is stopped early
+# --------------------------------------------------------------------------
+
+def test_a_pass_is_beyond_recovery_only_past_the_scans_it_may_miss():
+    # 36,000 scans at 99 %: 360 may be missed; the margin doubles that.
+    assert not rebuild.beyond_recovery(9000, 9360, 36000, 0.99)
+    assert not rebuild.beyond_recovery(9000, 9720, 36000, 0.99)
+    assert rebuild.beyond_recovery(9000, 9721, 36000, 0.99)
+    assert not rebuild.beyond_recovery(9000, 9000, 0, 0.99)
+
+
+def test_early_stop_waits_for_the_lag_to_hold():
+    stop = rebuild.EarlyStop(scans=36000, ratio=0.99)
+    assert not stop.update((9000, 10000), now=100.0)            # first seen behind
+    assert not stop.update((9200, 10200), now=100.0 + rebuild.EARLY_STOP_HOLD_S - 1)
+    assert stop.update((9400, 10400), now=100.0 + rebuild.EARLY_STOP_HOLD_S)
+
+
+def test_early_stop_spares_a_pass_that_is_catching_up():
+    stop = rebuild.EarlyStop(scans=36000, ratio=0.99)
+    assert not stop.update((9000, 10000), now=0.0)
+    assert not stop.update((9900, 10700), now=rebuild.EARLY_STOP_HOLD_S)   # 800 missing, was 1000
+    assert not stop.update((10000, 10100), now=2 * rebuild.EARLY_STOP_HOLD_S)  # recovered
+    assert not stop.update((10000, 11000), now=2 * rebuild.EARLY_STOP_HOLD_S + 1)  # behind anew
+
+
+def test_early_stop_needs_a_count():
+    stop = rebuild.EarlyStop(scans=36000, ratio=0.99)
+    assert not stop.update((9000, 10000), now=0.0)
+    assert not stop.update(None, now=rebuild.EARLY_STOP_HOLD_S)      # no fresh count: start over
+    assert not stop.update((9000, 10000), now=rebuild.EARLY_STOP_HOLD_S + 1)
+
+
+class BehindWatch(rebuild.RebuildWatch):
+    """A watch whose live count says the pass is far behind."""
+
+    def __init__(self, counts=(10, 100)):
+        self.counts, self.asked = counts, []
+
+    async def attempt_counts(self, attempt):
+        self.asked.append(attempt)
+        return self.counts
+
+
+def test_a_first_pass_beyond_recovery_is_stopped_early_and_run_slower(survey):
+    sdir, _ = survey
+    ticks = iter(range(0, 10**7, 20))
+    system = FakeSystem(play_s=None)          # the player never ends by itself
+    watch = BehindWatch()
+    outcome, _ = _rebuild(sdir, _config(sdir.parent, timeout_factor=1.0, timeout_margin_s=5000.0),
+                          system, clock=lambda: float(next(ticks)), watch=watch)
+    first, second = outcome.record["attempts"]
+    assert "stopped early" in first["problem"] and first["retry"] is True
+    assert first["stopped_early"] is True
+    assert [a["rate"] for a in outcome.record["attempts"]] == [1.0, 0.5]
+    # the slower pass is the last one: it is never stopped early
+    assert "did not finish" in second["problem"] and not second.get("stopped_early")
+    assert set(watch.asked) == {1}
+    player = [p for p in system.spawned if p.role == "player"][0]
+    assert (player.pid, SIGINT, True) in system.signals
+
+
+def test_a_single_pass_is_never_stopped_early(survey):
+    sdir, _ = survey
+    watch = BehindWatch()
+    outcome, _ = _rebuild(sdir, _config(sdir.parent, rate=0.5, retry=False),
+                          FakeSystem(poses=(1.0,)), watch=watch)
+    assert outcome.used == "rebuild" and watch.asked == []
+    assert not outcome.record["attempts"][0].get("stopped_early")
+
+
+def test_a_watch_with_no_count_stops_nothing(survey):
+    sdir, _ = survey
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), FakeSystem(poses=(1.0,)),
+                          watch=rebuild.RebuildWatch())
+    assert outcome.used == "rebuild" and len(outcome.record["attempts"]) == 1
