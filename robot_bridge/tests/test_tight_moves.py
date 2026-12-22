@@ -244,6 +244,23 @@ def test_the_skip_flag_is_a_pulse():
     assert s.value(1.0 + SKIP_WAIT_PULSE_S) == 1.0           # gone: the next wait is whole
 
 
+def test_the_retry_starting_is_read_from_controller_servers_log():
+    # 2026-12-22 16:55:08.688 "Received a goal ..." then .718 "Optimizer fail":
+    # the pulse must be over before the failure, not at it.
+    from tight_spot import is_follow_started
+    assert is_follow_started("controller_server", "Received a goal, begin computing control effort.")
+    assert not is_follow_started("planner_server", "Received a goal, begin computing control effort.")
+    assert not is_follow_started("controller_server", "Passing new path to controller.")
+    body = relay_source().split("def on_rosout")[1].split("node.create_subscription")[0]
+    started, failed = body.index("is_follow_started("), body.index("is_steering_failure(")
+    assert started < failed and body.count("skip_wait.cancel()") == 2
+
+
+def relay_source():
+    import pathlib
+    return pathlib.Path(relay.__file__).read_text(encoding="utf-8")
+
+
 def test_a_new_failure_ends_the_skip_pulse():
     # One ask, one wait: the retry that fails inside the pulse gets its wait.
     s = SkipWait()

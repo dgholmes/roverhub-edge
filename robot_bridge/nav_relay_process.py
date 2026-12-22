@@ -875,6 +875,7 @@ from tight_spot import (
     ControllerChoice,
     LocalGrid,
     SkipWait,
+    is_follow_started,
     is_steering_failure,
     plugin_names,
     rear_line,
@@ -6109,6 +6110,12 @@ def main() -> int:
     # log says so, and the bridge decides what to do about it.
     def on_rosout(msg) -> None:
         try:
+            if is_follow_started(msg.name, msg.msg):
+                # The wait is over and a retry has begun: a skip pulse still
+                # running is spent (tight_spot.FOLLOW_STARTED_TEXT).
+                skip_wait.cancel()
+                publish_skip_wait()
+                return
             if not is_steering_failure(msg.name, msg.msg):
                 return
             now = time.monotonic()

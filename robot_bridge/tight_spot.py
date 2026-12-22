@@ -156,8 +156,9 @@ SKIP_WAIT_MIN = 0.5            # the tree's min_battery: 0.0 skips, 1.0 does not
 # 1.0 s until 2026-12-22: ReactiveFallback reads the flag on every tick, so
 # one ask skipped EVERY wait inside the pulse -- at 16:55:08 seven failures in
 # 0.7 s, six rounds and the goal gone. Now 0.5 s (five publishes; the tree
-# ticks every 10 ms), and the relay ends the pulse at the next steering
-# failure (SkipWait.cancel): one ask, one wait.
+# ticks every 10 ms), and the relay ends the pulse when the retry it bought
+# starts (is_follow_started) and at any steering failure (SkipWait.cancel):
+# one ask, one wait.
 SKIP_WAIT_PULSE_S = 0.5
 SKIP_WAIT_REPEAT_S = 0.1
 # How old the relay's last turn-circle check may be to say "boxed in".
@@ -167,6 +168,19 @@ BOXED_IN_FRESH_S = 1.0
 def is_steering_failure(node_name: str, text: str) -> bool:
     """Whether a /rosout entry is controller_server's no-move failure."""
     return node_name.lstrip("/").split(".")[-1] == STEERING_FAILED_NODE and STEERING_FAILED_TEXT in text
+
+
+# controller_server logs this when it takes a follow goal: the tree's wait is
+# over (it ran out or was skipped) and a retry has begun. The relay ends the
+# skip pulse here, 30-150 ms BEFORE that retry can fail (2026-12-22 16:55:08),
+# where ending it on the failure itself would race the tree, which reads the
+# flag within 10 ms of the abort.
+FOLLOW_STARTED_TEXT = "Received a goal, begin computing control effort"
+
+
+def is_follow_started(node_name: str, text: str) -> bool:
+    """Whether a /rosout entry is controller_server taking a follow goal."""
+    return node_name.lstrip("/").split(".")[-1] == STEERING_FAILED_NODE and FOLLOW_STARTED_TEXT in text
 
 
 def steering_failed_line(boxed_in: bool) -> dict:
@@ -188,8 +202,8 @@ class SkipWait:
         self.requests += 1
 
     def cancel(self) -> None:
-        """A new steering failure: whatever pulse is running was for the
-        failure before, and this one's wait stands until the bridge asks."""
+        """The retry this pulse bought has started, or a new failure came:
+        the pulse is spent, and the next wait stands until the bridge asks."""
         self._until = -math.inf
 
     def value(self, now: float) -> float:
