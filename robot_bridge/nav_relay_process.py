@@ -4253,7 +4253,7 @@ def main() -> int:
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.duration import Duration
-    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
     from rclpy.node import Node
     from action_msgs.msg import GoalStatusArray
     from nav_msgs.msg import OccupancyGrid, Odometry
@@ -4275,6 +4275,15 @@ def main() -> int:
     # Default Python signal behaviour ends the process instead.
     rclpy.init(args=None, domain_id=domain, signal_handler_options=SignalHandlerOptions.NO)
     node = Node("roverhub_nav_relay")
+    # THE LIDAR'S IMU (200 Hz) has a node and an executor of its own. rclpy
+    # rebuilds its wait set from EVERY entity on an executor for each message,
+    # so on the main one (~50 subscriptions, timers and clients) the IMU alone
+    # cost over a third of a core, parked or walking. Measured on rover-jetson,
+    # 2026-12-22, with a stand-in of the same shape: 34 % of a core without
+    # the IMU, 71 % with it on the main executor, 46 % with it on its own.
+    # Only the two IMU subscriptions belong here; their callbacks catch
+    # everything, since an exception would end this spin.
+    imu_node = Node("roverhub_nav_relay_imu", enable_rosout=False, start_parameter_services=False)
     tracker = GoalTracker()
     # "cov": (cov_xy, cov_yaw) of the last /amcl_pose; None until AMCL has
     # published one, and until then the TF pose says nothing.
@@ -5370,8 +5379,8 @@ def main() -> int:
 
         node.create_timer(1.0 / calib_relay.CALIB_TICK_HZ, on_calib_tick,
                           callback_group=MutuallyExclusiveCallbackGroup())
-        node.create_subscription(Imu, calib_relay.IMU_TOPIC, on_imu, qos_profile_sensor_data,
-                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        imu_node.create_subscription(Imu, calib_relay.IMU_TOPIC, on_imu, qos_profile_sensor_data,
+                                     raw=True)
         calib_worker.start()
 
     # WHEN A WALK GETS STUCK: the planning grid for OTHER WAYS (transient
@@ -5680,8 +5689,8 @@ def main() -> int:
         # picked up within a fraction of a second.
         node.create_subscription(PointCloud2, STAIR_LIDAR_TOPIC, on_stair_lidar, qos_profile_sensor_data,
                                  callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
-        node.create_subscription(StairImu, STAIR_IMU_TOPIC, on_stair_imu, qos_profile_sensor_data,
-                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        imu_node.create_subscription(StairImu, STAIR_IMU_TOPIC, on_stair_imu, qos_profile_sensor_data,
+                                     raw=True)
         if stair_cfg["depth_topic"]:
             node.create_subscription(PointCloud2, stair_cfg["depth_topic"], on_stair_depth,
                                      qos_profile_sensor_data, callback_group=MutuallyExclusiveCallbackGroup(),
@@ -6166,6 +6175,9 @@ def main() -> int:
     executor.add_node(node)
     worker.start()
     threading.Thread(target=executor.spin, daemon=True).start()
+    imu_executor = SingleThreadedExecutor()
+    imu_executor.add_node(imu_node)
+    threading.Thread(target=imu_executor.spin, name="imu-executor", daemon=True).start()
 
     _emit({"ready": True})
     try:
@@ -6256,8 +6268,10 @@ def main() -> int:
             if calib_worker is not None:
                 calib_worker.stop()
             executor.shutdown()
+            imu_executor.shutdown()
             tf_listener.unregister()
             node.destroy_node()
+            imu_node.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
     return 0
