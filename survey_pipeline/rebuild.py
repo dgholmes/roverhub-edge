@@ -217,10 +217,20 @@ class RebuildWatch:
 # playing it to the end only delays the slower pass. EARLY_STOP_MARGIN times
 # the scans it may miss must be missing (a lag FAST-LIO2 could still work off
 # is not a miss), for EARLY_STOP_HOLD_S, and not shrinking. Only the watch's
-# live count can say so (RebuildWatch.attempt_counts); without one, a pass
-# runs to its end as before. kept_up_ratio itself is not touched.
+# live count can say so (RebuildWatch.attempt_counts); without one (the
+# preview off, or the rebuild run by hand), a pass runs to its end as before.
+# kept_up_ratio itself is not touched. And only while at least
+# EARLY_STOP_MIN_LEFT_S of playing is left: less is not worth a stop.
+#
+# The live count is NOT the count a pass is judged on at its end: its poses
+# are what the niced preview child heard, not what the recorder wrote, and its
+# scans are play time x the average scan rate. Whether the two agree is not
+# measured, so the stop is off unless RebuildOptions.early_stop
+# (SURVEY_REBUILD_EARLY_STOP): the pass plays on and its record notes
+# `would_stop_early` with the counts, to compare with its final ratio.
 EARLY_STOP_MARGIN = 2.0
 EARLY_STOP_HOLD_S = 30.0
+EARLY_STOP_MIN_LEFT_S = 300.0
 
 
 def beyond_recovery(poses: int, expected: int, scans: int, ratio: float,
@@ -839,21 +849,28 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 played = min(elapsed * rate, bag_seconds) if bag_seconds > 0 else 0.0
                 fraction = played / bag_seconds if bag_seconds > 0 else 0.0
                 await _tell_watch(watch, "attempt_progress", number, played)
-                if early is not None and early.update(
-                        await _tell_watch(watch, "attempt_counts", number), clock()):
+                await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
+                             lo + (hi - lo) * min(fraction, 1.0))
+                left_s = (bag_seconds - played) / rate if bag_seconds > 0 else 0.0
+                if (early is not None and left_s >= EARLY_STOP_MIN_LEFT_S and early.update(
+                        await _tell_watch(watch, "attempt_counts", number), clock())):
+                    heard, expected = early.last
+                    if not options.early_stop:
+                        # Noted once, and the pass plays on.
+                        record["would_stop_early"] = {
+                            "poses": heard, "scans": expected, "played_s": round(played, 1)}
+                        early = None
+                        continue
                     system.signal(procs["player"].pid, _sig("SIGINT"))
                     if not await _wait(procs["player"], PLAYER_STOP_S):
                         system.signal(procs["player"].pid, _sig("SIGKILL"))
                         await _wait(procs["player"], 2.0)
-                    heard, expected = early.last
                     problem = ("the rebuild fell too far behind to keep up ({:,} poses for {:,} "
                                "scans after {:.0f} min); stopped early".format(
                                    heard, expected, played / 60.0))
                     retry = True
                     record["stopped_early"] = True
                     break
-                await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
-                             lo + (hi - lo) * min(fraction, 1.0))
             if (problem is None and not cut_here and not stopped_at_end
                     and procs["player"].returncode not in (0, None)):
                 problem = "ros2 bag play failed (exit {}; see {})".format(
