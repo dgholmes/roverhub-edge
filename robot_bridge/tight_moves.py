@@ -136,6 +136,23 @@ ESCAPE_S = 0.6
 # A failure older than this when first seen (one from before the goal, or a
 # tick that came late) is not acted on.
 FAILURE_FRESH_S = 1.0
+# THE QUICK RETRY (2026-12-22). With room to turn, ONE failure used to cost
+# the tree's whole 5 s wait: in the 17:45 mission 38 s of 102 s with a goal
+# was standing still, 7 of the 11 stops a single failure followed by ~4.5 s
+# of nothing. Nav2's own default tree retries a failed follow at once and
+# waits only when that fails too; this does the same, QUICK_RETRY_S after the
+# failure: the measured stop (0.74-0.89 s) plus a local costmap update or two
+# (5 Hz), so the plan starts from a robot that stands and a map that has seen
+# where it stopped. A failure within REPEAT_S of the one before is the real
+# thing -- a person, a box -- and keeps the full wait, as before.
+QUICK_RETRY_S = 1.5
+REPEAT_S = 10.0
+# Never two skips closer than this. On 2026-12-22 16:55:08 the robot was boxed
+# in with something behind: seven failures in 0.7 s, every wait skipped, the
+# tree's six rounds gone and the goal failed in under a second (17:48:04 the
+# same). A skip that changed nothing is not asked for again: the next
+# failure inside the gap gets the wait.
+SKIP_GAP_S = 2.0
 
 
 class Escape:
@@ -150,16 +167,23 @@ class Escape:
         self._handled_at: Optional[float] = None
         self._until: Optional[float] = None
         self._failure_at: Optional[float] = None
+        # Kept across goals: a new goal from the same spot is the same spot.
+        self._last_failure_at: Optional[float] = None
+        self._last_skip_at: Optional[float] = None
         self.reset()
 
     def reset(self) -> None:
         """A new goal: no step in progress, counters zeroed. A failure already
         reported is not acted on again."""
         self._until = None
+        self._retry_at: Optional[float] = None
+        self._quiet = False
         self.failures = 0           # steering failures seen this goal
-        self.with_room = 0          # ... with room to turn: the wait kept
+        self.with_room = 0          # ... with room to turn, a repeat: the wait kept
+        self.quick = 0              # ... with room to turn, the first: retried quickly
         self.steps = 0              # backward steps out
         self.skips = 0              # waits skipped
+        self.kept = 0               # skips not asked: too soon after the last
         self.cut_short = 0          # steps stopped early: rear not clear / Nav2 back
 
     @property
@@ -168,9 +192,14 @@ class Escape:
 
     def update(self, report, now: float, rear_clear: bool,
                nav_resumed_at: Optional[float] = None) -> Tuple[Optional[float], bool]:
-        """`nav_resumed_at`: when Nav2's latest fresh velocity sample was
-        captured, if any; one newer than the failure means it is steering
-        again and the step gives way."""
+        """`nav_resumed_at`: when Nav2's latest fresh MOVING velocity sample
+        was captured, if any (None: nothing fresh, or a zero). Nav2 is
+        steering again when one is newer than the failure AND it had gone
+        quiet in between. Without the second half the velocity smoother's
+        falling tail counted: it ramps the last ask down for up to 0.5 s
+        after the abort (max_decel 1.0, longer for a turn), so a failure at
+        walking speed always "resumed" -- 2026-12-22 16:57, six steps out,
+        five cut short on the first tick, one wait skipped."""
         skip = False
         if (report is not None and report.captured_at != self._handled_at
                 and now - report.captured_at > FAILURE_FRESH_S):
@@ -178,31 +207,60 @@ class Escape:
         if report is not None and report.captured_at != self._handled_at:
             self._handled_at = report.captured_at
             self.failures += 1
+            repeat = (self._last_failure_at is not None
+                      and report.captured_at - self._last_failure_at < REPEAT_S)
+            self._last_failure_at = report.captured_at
+            self._retry_at = None
+            if self._until is None:
+                self._failure_at, self._quiet = report.captured_at, False
             if not report.boxed_in:
-                self.with_room += 1
+                if repeat:
+                    self.with_room += 1
+                elif self._until is None:
+                    self._retry_at = report.captured_at + QUICK_RETRY_S
             elif rear_clear and self._until is None:
-                self._until, self._failure_at = now + ESCAPE_S, report.captured_at
+                self._until = now + ESCAPE_S
                 self.steps += 1
             elif self._until is None:
                 skip = True
+        if nav_resumed_at is None:
+            self._quiet = True
+        resumed = (self._quiet and nav_resumed_at is not None and self._failure_at is not None
+                   and nav_resumed_at > self._failure_at)
+        if self._retry_at is not None:
+            if resumed:
+                self._retry_at = None
+            elif now >= self._retry_at:
+                self._retry_at = None
+                self.quick += 1
+                skip = True
         if self._until is not None:
-            resumed = nav_resumed_at is not None and nav_resumed_at > self._failure_at
             if now < self._until and rear_clear and not resumed:
-                return -REVERSE_STEP_MPS, skip
+                return -REVERSE_STEP_MPS, self._ask(skip, now)
             if now < self._until:
                 self.cut_short += 1
             self._until = None
             skip = not resumed
-        if skip:
-            self.skips += 1
-        return None, skip
+        return None, self._ask(skip, now)
+
+    def _ask(self, skip: bool, now: float) -> bool:
+        """The skip, unless one was asked less than SKIP_GAP_S ago."""
+        if not skip:
+            return False
+        if self._last_skip_at is not None and now - self._last_skip_at < SKIP_GAP_S:
+            self.kept += 1
+            return False
+        self._last_skip_at = now
+        self.skips += 1
+        return True
 
     def summary(self) -> Optional[str]:
         if not self.failures:
             return None
         return (f"steering found no move {self.failures} time(s): {self.steps} backward step(s) "
-                f"out ({self.cut_short} cut short), {self.skips} wait(s) skipped, "
-                f"{self.with_room} with room to turn (waited)")
+                f"out ({self.cut_short} cut short), {self.skips} wait(s) skipped "
+                f"({self.quick} a quick retry with room to turn, {self.kept} not asked so soon "
+                f"after the last), {self.with_room} with room to turn (waited)")
 
 
 # -- turnarounds: turn on the spot at the robot's pace, not MPPI's (2026-12-08) ------

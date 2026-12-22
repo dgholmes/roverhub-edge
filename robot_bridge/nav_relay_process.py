@@ -6113,6 +6113,10 @@ def main() -> int:
                 return
             now = time.monotonic()
             boxed_in = boxed["in"] and now - boxed["at"] <= BOXED_IN_FRESH_S
+            # One ask skips one wait: a pulse still running is for the
+            # failure before this one (tight_spot.SkipWait.cancel).
+            skip_wait.cancel()
+            publish_skip_wait()
             _emit(steering_failed_line(boxed_in))
         except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
             _emit({"error": f"rosout callback failed: {exc!r}"})

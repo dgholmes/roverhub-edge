@@ -217,7 +217,8 @@ def test_joy_trim_sends_the_backward_step_open_loop():
 # --- when the steering finds no move (2026-12-07 17:21) ----------------------------------
 
 from nav_link import SteeringFailureReport  # noqa: E402
-from tight_moves import ESCAPE_S, FAILURE_FRESH_S, Escape  # noqa: E402
+from tight_moves import (ESCAPE_S, FAILURE_FRESH_S, QUICK_RETRY_S, REPEAT_S, SKIP_GAP_S,  # noqa: E402
+                         Escape)
 from tight_spot import (SKIP_WAIT_MIN, SKIP_WAIT_PULSE_S, SkipWait, is_steering_failure,  # noqa: E402
                         steering_failed_line)
 
@@ -243,6 +244,17 @@ def test_the_skip_flag_is_a_pulse():
     assert s.value(1.0 + SKIP_WAIT_PULSE_S) == 1.0           # gone: the next wait is whole
 
 
+def test_a_new_failure_ends_the_skip_pulse():
+    # One ask, one wait: the retry that fails inside the pulse gets its wait.
+    s = SkipWait()
+    s.request(1.0)
+    s.cancel()
+    assert s.value(1.05) == 1.0
+    s.request(2.0)
+    assert s.value(2.05) == 0.0
+    assert SKIP_WAIT_PULSE_S <= 0.5
+
+
 def test_boxed_in_with_a_clear_rear_steps_back_then_skips():
     e = Escape()
     f = _fail(10.0)
@@ -262,11 +274,63 @@ def test_boxed_in_with_something_behind_skips_at_once():
     assert e.steps == 0 and e.skips == 1
 
 
-def test_with_room_to_turn_the_wait_stays():
+def test_with_room_to_turn_the_first_failure_is_retried_quickly():
+    # 2026-12-22 17:45: 7 of 11 stops were ONE failure and ~4.5 s of standing.
     e = Escape()
-    assert e.update(_fail(5.0, boxed=False), 5.0, True) == (None, False)
-    assert e.with_room == 1 and e.skips == 0
+    f = _fail(5.0, boxed=False)
+    assert e.update(f, 5.0, True) == (None, False)
+    assert e.update(f, 5.0 + QUICK_RETRY_S - 0.05, True) == (None, False)   # the robot is still stopping
+    assert e.update(f, 5.0 + QUICK_RETRY_S, True) == (None, True)
+    assert e.update(f, 5.0 + QUICK_RETRY_S + 0.05, True) == (None, False)   # once
+    assert (e.quick, e.skips, e.with_room, e.steps) == (1, 1, 0, 0)
+    assert QUICK_RETRY_S >= 0.89 + 2 * 0.2          # the worst stop, then two local costmap updates
+
+
+def test_with_room_to_turn_a_repeat_keeps_the_wait():
+    e = Escape()
+    first = _fail(5.0, boxed=False)
+    e.update(first, 5.0, True)
+    assert e.update(first, 5.0 + QUICK_RETRY_S, True) == (None, True)
+    again = _fail(8.0, boxed=False)                 # the retry failed too: something is there
+    for i in range(60):
+        assert e.update(again, 8.0 + i * 0.1, True) == (None, False)
+    assert e.with_room == 1 and e.skips == 1
     assert "with room to turn" in e.summary()
+    later = _fail(8.0 + REPEAT_S + 0.1, boxed=False)   # a long clear walk later: the first again
+    e.update(later, later.captured_at, True)
+    assert e.update(later, later.captured_at + QUICK_RETRY_S, True) == (None, True)
+
+
+def test_a_quick_retry_is_dropped_when_nav2_steers_again_by_itself():
+    e = Escape()
+    f = _fail(5.0, boxed=False)
+    e.update(f, 5.0, True, nav_resumed_at=4.95)     # the sample from before the failure
+    e.update(f, 5.4, True)                           # quiet
+    e.update(f, 5.6, True, nav_resumed_at=5.55)     # a new goal: steering again
+    assert e.update(f, 5.0 + QUICK_RETRY_S, True, nav_resumed_at=6.45) == (None, False)
+    assert e.skips == 0
+
+
+def test_a_new_goal_from_the_same_spot_is_still_a_repeat():
+    e = Escape()
+    f = _fail(5.0, boxed=False)
+    e.update(f, 5.0, True)
+    e.update(f, 5.0 + QUICK_RETRY_S, True)
+    e.reset()
+    again = _fail(9.0, boxed=False)
+    for i in range(30):
+        assert e.update(again, 9.0 + i * 0.1, True) == (None, False)
+
+
+def test_skips_are_never_back_to_back():
+    # 2026-12-22 16:55:08, boxed in with something behind: 7 failures in
+    # 0.7 s, 7 waits skipped, the tree's six rounds and the goal gone in 1 s.
+    e = Escape()
+    asked = [e.update(_fail(5.0 + i * 0.1), 5.0 + i * 0.1, False)[1] for i in range(7)]
+    assert asked == [True] + [False] * 6
+    assert (e.failures, e.skips, e.kept) == (7, 1, 6)
+    t = 5.0 + SKIP_GAP_S + 0.1
+    assert e.update(_fail(t), t, False) == (None, True)     # a fresh failure after the gap
 
 
 def test_the_step_stops_when_the_rear_closes_and_still_skips():
@@ -281,8 +345,25 @@ def test_the_step_gives_way_when_nav2_steers_again():
     e = Escape()
     f = _fail(1.0)
     assert e.update(f, 1.0, True)[0] == -REVERSE_STEP_MPS
+    assert e.update(f, 1.1, True)[0] == -REVERSE_STEP_MPS                 # Nav2 quiet: the abort
     assert e.update(f, 1.2, True, nav_resumed_at=1.15) == (None, False)   # no skip: it's planning
     assert e.update(f, 1.3, True, nav_resumed_at=0.9)[0] is None          # done either way
+
+
+def test_the_smoothers_falling_tail_is_not_nav2_steering_again():
+    # 2026-12-22 16:57:11.555, failed at 0.2 m/s and turning: the asks after
+    # it were wz 0.241 (11.83) and 0.041 (12.03), the velocity smoother
+    # ramping down, and the step was cut short on its first tick: 6 steps,
+    # 5 cut short, 1 wait skipped, the other five waited the 5 s.
+    e = Escape()
+    f = _fail(1.0)
+    t, sent = 1.0, []
+    while t < 1.0 + ESCAPE_S:
+        sent.append(e.update(f, t, True, nav_resumed_at=t - 0.02))        # a moving sample every tick
+        t += 0.05
+    assert all(s == (-REVERSE_STEP_MPS, False) for s in sent)
+    assert e.update(f, 1.0 + ESCAPE_S + 0.01, True) == (None, True)       # the tail has ended: skip
+    assert (e.steps, e.cut_short, e.skips) == (1, 0, 1)
 
 
 def test_an_old_failure_is_not_acted_on():

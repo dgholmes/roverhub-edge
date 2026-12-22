@@ -994,8 +994,8 @@ class NavSupervisor:
             return
         sample = self._link.last_cmd_vel
         fresh = sample is not None and self._clock() - sample.captured_at <= self._stale_s
-        # After a steering failure with the robot boxed in: a backward step
-        # out, then the tree's 5 s wait skipped (tight_moves.Escape).
+        # After a steering failure: boxed in, a backward step out and the
+        # tree's 5 s wait skipped; with room, one quick retry (tight_moves.Escape).
         # Nav2 steering again means a fresh sample that moves: controller_server
         # publishes a zero velocity when it aborts a follow, and that is the
         # failure, not a recovery (the 2026-12-07 17:42 walk: all 5 steps cut
@@ -1005,7 +1005,7 @@ class NavSupervisor:
             getattr(self._link, "last_steering_failure", None), self._clock(), self._rear_clear(),
             sample.captured_at if moving else None)
         if skip:
-            logger.info("steering found no move, boxed in: asking Nav2 to plan again without its 5 s wait")
+            logger.info("steering found no move: asking Nav2 to plan again without its 5 s wait")
             asker = getattr(self._link, "skip_wait", None)
             if asker is not None:
                 await asker()

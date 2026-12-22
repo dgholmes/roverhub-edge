@@ -142,7 +142,8 @@ def rear_line(clear: bool, turn_room: bool = False) -> dict:
 # that failure and tells the bridge, with whether the robot is BOXED IN
 # (something inside its turn circle, TURN_RADIUS_M). Boxed in, the bridge
 # steps back if the rear is clear (tight_moves.Escape) and then asks the relay
-# to skip the wait; with room to turn the wait stays, for the person.
+# to skip the wait; with room to turn the first failure is retried after
+# QUICK_RETRY_S and a repeat keeps the wait, for the person (2026-12-22).
 STEERING_FAILED_NODE = "controller_server"
 STEERING_FAILED_TEXT = "Optimizer fail to compute path"
 # The skip reaches the tree through Humble's IsBatteryLow condition, the one
@@ -152,7 +153,12 @@ STEERING_FAILED_TEXT = "Optimizer fail to compute path"
 # bridge asks, 0.0. It is not a battery; the topic name says what it is.
 SKIP_WAIT_TOPIC = "/nav_recovery/skip_wait"
 SKIP_WAIT_MIN = 0.5            # the tree's min_battery: 0.0 skips, 1.0 does not
-SKIP_WAIT_PULSE_S = 1.0
+# 1.0 s until 2026-12-22: ReactiveFallback reads the flag on every tick, so
+# one ask skipped EVERY wait inside the pulse -- at 16:55:08 seven failures in
+# 0.7 s, six rounds and the goal gone. Now 0.5 s (five publishes; the tree
+# ticks every 10 ms), and the relay ends the pulse at the next steering
+# failure (SkipWait.cancel): one ask, one wait.
+SKIP_WAIT_PULSE_S = 0.5
 SKIP_WAIT_REPEAT_S = 0.1
 # How old the relay's last turn-circle check may be to say "boxed in".
 BOXED_IN_FRESH_S = 1.0
@@ -180,6 +186,11 @@ class SkipWait:
     def request(self, now: float) -> None:
         self._until = now + SKIP_WAIT_PULSE_S
         self.requests += 1
+
+    def cancel(self) -> None:
+        """A new steering failure: whatever pulse is running was for the
+        failure before, and this one's wait stands until the bridge asks."""
+        self._until = -math.inf
 
     def value(self, now: float) -> float:
         return 0.0 if now < self._until else 1.0
