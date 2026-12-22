@@ -128,11 +128,10 @@ Pose = Tuple[float, float, float]
 Polygon = List[Tuple[float, float]]
 
 MAX_ITERATIONS = 3
-# 4.0 until 2026-12-22. A flight in view confirms in three frames (1.0-1.5 s
-# at the relay's 2 Hz); the rest of the time was only ever spent where nothing
-# can be seen, and every such detection ran to the end (2026-12-13 journal:
-# 4-5 s each). 3.0 s is six frames, twice what confirming takes.
-DETECT_TIMEOUT_S = 3.0
+# Not shortened (looked at 2026-12-22): on 2026-12-13 the detections that
+# CONFIRMED flight 1 took about 3 s each on rover-jetson (16:08:25, 16:18:12,
+# 16:49:43), so a 3 s limit would turn hits into misses.
+DETECT_TIMEOUT_S = 4.0
 # Going down, detect from at least this far back from the top edge.
 DETECT_DOWN_FROM_M = 1.5
 # Going up: THE LOOK POSE (module docstring).
@@ -1568,6 +1567,9 @@ class StairsAligner:
                 # was only ever logged -- and from the standoff, inside the
                 # lidar's blind patch, there was usually none: each try stood
                 # for the whole detect timeout (2026-12-13: 4-5 s a try).
+                # What goes with it: the "detector disagrees with the map"
+                # refusal after a move. A kept target passed that check where
+                # it was confirmed, at the look distance.
                 det, disagree = await self.detect(prior)
                 if disagree is not None:
                     raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")

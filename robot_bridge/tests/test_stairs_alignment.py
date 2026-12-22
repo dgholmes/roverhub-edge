@@ -755,12 +755,9 @@ def test_a_target_not_kept_is_still_detected_again_after_a_move():
     assert len(link.calls) >= 2 and link.calls[-1] < 0.85  # no look pose: the standoff is asked
 
 
-def test_the_detect_timeout_leaves_room_to_confirm():
-    import nav_relay_process as relay
+def test_the_detect_timeout_covers_the_confirmations_measured():
     from stairs_alignment import DETECT_TIMEOUT_S
-    # three frames confirm (StairTracker confirm_after); twice that many fit
-    assert DETECT_TIMEOUT_S * relay.STAIR_DETECT_HZ >= 6
-    assert DETECT_TIMEOUT_S <= 3.0
+    assert DETECT_TIMEOUT_S >= 4.0      # 2026-12-13: confirming took ~3 s on the Jetson
 
 
 def test_the_detect_loop_does_not_sleep_after_the_confirming_frame():
