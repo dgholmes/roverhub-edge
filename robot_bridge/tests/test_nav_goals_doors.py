@@ -8,6 +8,7 @@ import asyncio
 import json
 
 import nav_doors
+import pytest
 from cloud_loss import CloudLossPolicy
 from nav_doors import parse_doors
 from test_command_sender import CANCEL, DRIVE_STOP, NAV_MAP
@@ -60,6 +61,8 @@ async def _door_rig(make_config, doorway="clear", doors=(DOOR,), static=STATIC, 
     rig.static_pending = []
     rig.voice = FakeVoice()
     rig.nav.set_voice(rig.voice)
+    rig.people = [1.5]          # one person, 1.5 m ahead (Greeter.people_distances)
+    rig.nav.people_distances = lambda: rig.people
     rig.nav.set_run_doors(parse_doors(list(doors)))
     rig.events = []
     rig.nav.on_door_event = lambda kind, label: rig.events.append((kind, label))
@@ -221,6 +224,65 @@ async def test_stuck_away_from_a_door_says_excuse_me_then_auto(make_config):
     await until(lambda: _sent(rig, "follow"), "option A walked")
     assert [k for k, _ in rig.voice.said] == ["excuse_me"]
     assert not rig.nav.door_waiting
+
+
+@pytest.mark.parametrize("people, spoken", [
+    ([1.5], True),
+    ([None], True),        # seen, too close for a distance (feet out of the frame)
+    ([6.0, 2.0], True),
+    ([], False),           # looking, and nobody there
+    ([6.0], False),        # somebody far off is not in the way
+    (None, False),         # detection off or silent: it cannot know, so it does not ask
+])
+async def test_excuse_me_needs_a_person_seen_near(make_config, people, spoken):
+    # 2026-12-23: a stuck walk said it to an empty room, at every stuck goal.
+    rig = await _door_rig(make_config)
+    rig.people = people
+    await _leg(rig)
+    await _at(rig, 0.5)
+    await rig.answer("aborted")
+    await until(lambda: _sent(rig, "follow"), "option A walked either way")
+    assert [k for k, _ in rig.voice.said] == (["excuse_me"] if spoken else [])
+
+
+async def test_excuse_me_is_silent_when_nothing_tells_it_about_people(make_config):
+    rig = await _door_rig(make_config)
+    rig.nav.people_distances = None
+
+    await _leg(rig)
+    await _at(rig, 0.5)
+    await rig.answer("aborted")
+    await until(lambda: _sent(rig, "follow"))
+    assert rig.voice.said == []
+
+
+async def test_a_failing_people_reading_is_silent_and_the_walk_goes_on(make_config):
+    rig = await _door_rig(make_config)
+
+    def broken():
+        raise RuntimeError("no feed")
+
+    rig.nav.people_distances = broken
+    await _leg(rig)
+    await _at(rig, 0.5)
+    await rig.answer("aborted")
+    await until(lambda: _sent(rig, "follow"))
+    assert rig.voice.said == []
+
+
+async def test_a_silent_stuck_does_not_use_up_the_30_s(make_config):
+    rig = await _door_rig(make_config, doors=())
+    rig.people = []
+    await _leg(rig)
+    await rig.answer("aborted")
+    await until(lambda: _sent(rig, "follow"))
+    await rig.answer("accepted")
+    await until(lambda: rig.sup.armed)
+    await _at(rig, 0.0, 10.0)
+    rig.people = [1.0]
+    await rig.answer("aborted")
+    await until(lambda: rig.nav.status.state == "aborted")
+    assert [k for k, _ in rig.voice.said] == ["excuse_me"]
 
 
 async def test_excuse_me_at_most_once_in_30_s_across_legs(make_config):

@@ -768,6 +768,13 @@ def attach_nav_avoidance(config: BridgeConfig, nav: Optional[NavGoalController],
     return hold
 
 
+def attach_nav_people(nav: Optional[NavGoalController], greeter) -> None:
+    """A stuck walk says "excuse me" only to a person perception sees
+    (nav_goals._person_near). No greeter feed: it stays silent."""
+    if nav is not None and greeter is not None:
+        nav.people_distances = greeter.people_distances
+
+
 def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, robot_id: str) -> None:
     """A tap goal the walk check stopped is resent, once its position is
     confirmed, through the sender's NAV_GOTO path (nav_goals RE-CHECKING THE
@@ -1996,6 +2003,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # While Nav2 walks: Dobot's own avoidance off, and a slower walk with
     # people near (nav_avoidance.py).
     avoidance_hold = attach_nav_avoidance(config, nav, adapter, latest_state, greeter, sender)
+    attach_nav_people(nav, greeter)
     # Who holds control is part of /state (spec 7.4) and is published as soon
     # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
     # release, idle power-down's release (final review M6).

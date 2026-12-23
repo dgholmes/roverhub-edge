@@ -53,6 +53,9 @@ DOOR_NEAR_M = 0.6
 DOOR_THANKS_PROGRESS_M = 1.0
 DOOR_THANKS_WINDOW_S = 30.0
 EXCUSE_ME_MIN_GAP_S = 30.0
+# "Excuse me" is for a person: said only with one seen this near (or too near
+# for a distance). On 2026-12-23 every stuck goal said it, to an empty room.
+EXCUSE_ME_PERSON_M = 3.0
 # How often a doorway is asked about, approaching or waiting.
 DOORWAY_POLL_S = 1.0
 # maps.DOOR_MAX_AREA_M2: a bigger polygon is a room, not a doorway.

@@ -27,6 +27,23 @@ def _boot(make_config, tmp_path):
     return safety, persister
 
 
+def test_excuse_me_reads_the_greeters_people_feed():
+    class Nav:
+        people_distances = None
+
+    class Greeter:
+        def people_distances(self):
+            return [1.0]
+
+    nav = Nav()
+    main.attach_nav_people(nav, Greeter())
+    assert nav.people_distances() == [1.0]
+    unwired = Nav()
+    main.attach_nav_people(unwired, None)     # GREETER_PEOPLE_PORT=0
+    assert unwired.people_distances is None
+    main.attach_nav_people(None, Greeter())   # nav off
+
+
 # --- the policy in the bridge state ----------------------------------------------------
 
 

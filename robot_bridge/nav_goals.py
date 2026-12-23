@@ -581,6 +581,9 @@ class NavGoalController:
         # Walks the option "auto" chose (CommandSender.auto_resolve_nav, wired
         # by main). None: "auto" ends the goal instead.
         self.on_auto_resolve: Optional[AutoResolve] = None
+        # Greeter.people_distances: each person perception sees now, in
+        # metres (None: too near for one); None when it is not looking.
+        self.people_distances: Optional[Callable[[], Optional[list]]] = None
         self._stuck: Optional[_Stuck] = None
         self._stuck_tasks: set[asyncio.Task] = set()
         # The goal as sent, who sent it, where its walk started, and the
@@ -1405,8 +1408,23 @@ class NavGoalController:
         self._excuse_me()
         return False
 
+    def _person_near(self) -> bool:
+        """Does perception see a person near, now? Not looking (detection
+        off, feed silent, no reader) is no: it asks nobody it cannot see."""
+        if self.people_distances is None:
+            return False
+        try:
+            seen = self.people_distances()
+        except Exception:  # noqa: BLE001 -- a courtesy never breaks the walk
+            logger.exception("people reading unavailable")
+            return False
+        return any(d is None or d <= nav_doors.EXCUSE_ME_PERSON_M for d in seen or ())
+
     def _excuse_me(self) -> None:
         if self._voice is None or self._door_wait_s <= 0:
+            return
+        if not self._person_near():
+            logger.info("nav goal %s: stuck with nobody seen near, so no \"excuse me\"", self._status.goal_id)
             return
         now = self._clock()
         if self._last_excuse_me_at is not None and now - self._last_excuse_me_at < nav_doors.EXCUSE_ME_MIN_GAP_S:
