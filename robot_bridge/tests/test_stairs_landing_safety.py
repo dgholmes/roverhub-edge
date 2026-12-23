@@ -296,6 +296,55 @@ async def test_a_turn_that_stalls_near_its_end_is_blocked_within_the_window():
     assert stalled and rig.clock.t - stalled[0] <= sc.ALIGN_NO_PROGRESS_S + 1.0
 
 
+# --- A WEAK LAST TURN (2026-12-23) --------------------------------------------------------
+
+
+def _answers_only_above(rig, onset, gain=0.5):
+    """RL in place on rover-jetson, 2026-12-23 20:20: asked 0.15-0.2 rad/s the
+    robot stood (0.01 rad/s); asked 0.35-0.4 it turned at about half that."""
+    step = rig.world.step
+
+    def deadband(dt):
+        rig.world.turn_gain = gain if abs(rig.world.v[2]) >= onset - 1e-6 else 0.0
+        step(dt)
+    rig.world.step = deadband
+
+
+@pytest.mark.parametrize("degrees", [16.0, -16.0, 8.0, 4.0])
+async def test_a_turn_the_robot_does_not_answer_is_asked_harder_before_it_is_blocked(degrees):
+    # The 2F flight 1 line-up: +16 deg, stood with 8.3 deg to go on open
+    # floor, "blocked", and the climb refused.
+    from stair_align import TurnInPlace
+    rig = Rig()
+    _answers_only_above(rig, 0.30)
+    asked = []
+    real = rig.controller._driver.set_velocity
+
+    async def noting(velocity, gait, *a, **kw):
+        asked.append(abs(velocity[2]))
+        return await real(velocity, gait, *a, **kw)
+    rig.controller._driver.set_velocity = noting
+    yaw0 = rig.world.yaw
+    await rig.controller.run_primitives((TurnInPlace(math.radians(degrees), math.radians(degrees)),))
+    assert abs(math.degrees(rig.world.yaw - yaw0) - degrees) <= sc.ALIGN_TURN_DONE_DEG + 0.5
+    assert max(asked) <= sc.TURN_RATE + 1e-6      # never harder than any other line-up turn
+    assert rig.world.v == (0.0, 0.0, 0.0)
+
+
+async def test_a_turn_the_robot_answers_is_not_asked_harder():
+    from stair_align import TurnInPlace
+    rig = Rig()
+    asked = []
+    real = rig.controller._driver.set_velocity
+
+    async def noting(velocity, gait, *a, **kw):
+        asked.append(abs(velocity[2]))
+        return await real(velocity, gait, *a, **kw)
+    rig.controller._driver.set_velocity = noting
+    await rig.controller.run_primitives((TurnInPlace(math.radians(8.0), math.radians(8.0)),))
+    assert max(asked) <= math.radians(8.0) * sc.K_YAW + sc.YAW_QUANTUM
+
+
 # --- CLOSE ENOUGH ONLY WHEN SEEN ---------------------------------------------------------
 
 

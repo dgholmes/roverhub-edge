@@ -407,6 +407,15 @@ ALIGN_NO_PROGRESS_DEG = 3.0
 # not move at all, a few degrees left or many, is still blocked in
 # ALIGN_NO_PROGRESS_S.
 ALIGN_MIN_TURN_PROGRESS_DEG = 0.5
+# A WEAK LAST TURN (2026-12-23, PICT 2F flight 1): in RL, asked 0.15-0.2 rad/s
+# (/joy's smallest turn stick) the robot stood still with 8 deg to go on open
+# floor; that was called blocked, the sliver ahead taken as a wall, and the
+# climb refused. A line-up turn not making its progress is asked harder,
+# from ALIGN_TURN_PUSH_AFTER_S and up to TURN_RATE over ALIGN_TURN_PUSH_OVER_S,
+# before ALIGN_NO_PROGRESS_S calls it blocked. What it took is kept until the
+# turn ends or passes its target.
+ALIGN_TURN_PUSH_AFTER_S = 0.4
+ALIGN_TURN_PUSH_OVER_S = 0.8
 TURN_RATE = 0.4                  # rad/s turning in place on a landing
 MIN_TURN_RATE = 0.15
 TURN_DONE_DEG = 3.0
@@ -1395,6 +1404,7 @@ class StairsController:
         deadline = self._clock() + TURN_TIMEOUT_S
         best, best_at = math.inf, self._clock()
         started = False
+        least, side = MIN_TURN_RATE, math.copysign(1.0, delta)   # A WEAK LAST TURN
         while True:
             odom = self._primitive_check(should_stop)
             err = _wrap(target - odom.yaw)
@@ -1416,7 +1426,13 @@ class StairsController:
             if now > deadline:
                 await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpMoveFailed("lining up: the turn did not finish in time")
-            rate = max(MIN_TURN_RATE, min(TURN_RATE, abs(err) * K_YAW))
+            if err * side < 0:      # passed it: back gently
+                least, side = MIN_TURN_RATE, -side
+                best, best_at = abs(err), now
+            push = (now - best_at - ALIGN_TURN_PUSH_AFTER_S) / ALIGN_TURN_PUSH_OVER_S
+            if started and push > 0:
+                least = max(least, MIN_TURN_RATE + (TURN_RATE - MIN_TURN_RATE) * min(1.0, push))
+            rate = max(least, min(TURN_RATE, abs(err) * K_YAW))
             sent_at = self._clock()
             await self._drive(0.0, math.copysign(rate, err) / K_YAW, TURN_RATE, turning=True)
             if not started:
