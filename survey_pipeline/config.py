@@ -126,6 +126,12 @@ class RebuildOptions:
     # 0.0.63: run a pass that fell behind once more at half the rate. Off for a
     # survey that chose a single pass ("full" or "half"); never from .env.
     retry: bool = True
+    # Stop a first pass that can no longer keep up and go straight to the
+    # slower one (rebuild.EarlyStop). Off: the pass plays to its end and its
+    # record only notes when it would have been stopped (`would_stop_early`),
+    # so real surveys can show whether the live count agrees with the final
+    # one before this is trusted. SURVEY_REBUILD_EARLY_STOP=1 turns it on.
+    early_stop: bool = False
 
     def __post_init__(self) -> None:
         if not 0.05 <= float(self.rate) <= 4.0:
@@ -215,7 +221,8 @@ class PipelineConfig:
                 timeout_factor=_env_float("SURVEY_REBUILD_TIMEOUT_FACTOR", 1.5),
                 timeout_margin_s=_env_float("SURVEY_REBUILD_TIMEOUT_MARGIN_S", 180.0),
                 legs_check=_env_bool("SURVEY_LEGS_CHECK", True),
-                preview=_env_bool("SURVEY_REBUILD_PREVIEW", True)),
+                preview=_env_bool("SURVEY_REBUILD_PREVIEW", True),
+                early_stop=_env_bool("SURVEY_REBUILD_EARLY_STOP", False)),
         )
         values.update(overrides)
         return cls(**values)

@@ -120,6 +120,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -173,13 +174,17 @@ WINDOW_END_GRACE_S = 2.0
 REJECTED_MERGE_WINDOW = "REJECTED_MERGE_WINDOW"
 
 Window = Optional[Tuple[float, Optional[float]]]
+# The operator's stop (params["stop_at_s"]) must leave at least this much
+# walking to make a map of.
+MIN_STOP_AT_S = 30.0
 
 ProgressFn = Callable[[str, float], Awaitable[None]]
 
 
 class RebuildWatch:
     """What a rebuild tells whoever watches it (WATCHING IT). Every method is
-    a no-op here; the bridge overrides them. None of them may end a rebuild:
+    a no-op here; the bridge overrides them. None of them may fail a rebuild
+    (only attempt_counts can have a first pass stopped early, EarlyStop):
     `_tell_watch` logs and swallows what they raise."""
 
     async def attempt_started(self, info: dict) -> bool:
@@ -194,11 +199,71 @@ class RebuildWatch:
     async def attempt_ended(self, attempt: int) -> None:
         """The attempt's processes are being stopped, however it ended."""
 
+    async def attempt_counts(self, attempt: int) -> Optional[Tuple[int, int]]:
+        """(poses heard, scans played) of the running attempt, from a count
+        that is fresh and old enough to judge; None when there is none (no
+        preview, too early, a stale count). Only an early stop reads it."""
+        return None
+
     async def attempt_finished(self, record: dict) -> None:
         """The attempt's record (rebuild.json's `attempts` entry)."""
 
     async def finished(self, record: dict) -> None:
         """The whole rebuild's record (rebuild.json), fresh or reused."""
+
+
+# STOPPING A PASS EARLY. A first pass that has already missed more scans than
+# the whole recording may miss cannot keep up however the rest goes, and
+# playing it to the end only delays the slower pass. EARLY_STOP_MARGIN times
+# the scans it may miss must be missing (a lag FAST-LIO2 could still work off
+# is not a miss), for EARLY_STOP_HOLD_S, and not shrinking. Only the watch's
+# live count can say so (RebuildWatch.attempt_counts); without one (the
+# preview off, or the rebuild run by hand), a pass runs to its end as before.
+# kept_up_ratio itself is not touched. And only while at least
+# EARLY_STOP_MIN_LEFT_S of playing is left: less is not worth a stop.
+#
+# The live count is NOT the count a pass is judged on at its end: its poses
+# are what the niced preview child heard, not what the recorder wrote, and its
+# scans are play time x the average scan rate. Whether the two agree is not
+# measured, so the stop is off unless RebuildOptions.early_stop
+# (SURVEY_REBUILD_EARLY_STOP): the pass plays on and its record notes
+# `would_stop_early` with the counts, to compare with its final ratio.
+EARLY_STOP_MARGIN = 2.0
+EARLY_STOP_HOLD_S = 30.0
+EARLY_STOP_MIN_LEFT_S = 300.0
+
+
+def beyond_recovery(poses: int, expected: int, scans: int, ratio: float,
+                    margin: float = EARLY_STOP_MARGIN) -> bool:
+    """True when `expected - poses` scans are missing so far and that is more
+    than `margin` times what all `scans` may miss at `ratio`."""
+    if scans <= 0:
+        return False
+    return (int(expected) - int(poses)) > margin * (1.0 - float(ratio)) * int(scans)
+
+
+class EarlyStop:
+    """Whether a running pass should be stopped: `update` with the watch's
+    (poses, expected) and the time, True once it has been beyond recovery for
+    EARLY_STOP_HOLD_S without the gap shrinking."""
+
+    def __init__(self, scans: int, ratio: float) -> None:
+        self.scans, self.ratio = int(scans), float(ratio)
+        self._since: Optional[float] = None
+        self._missing = 0
+        self.last: Optional[Tuple[int, int]] = None
+
+    def update(self, counts: Optional[Tuple[int, int]], now: float) -> bool:
+        if not counts or not beyond_recovery(counts[0], counts[1], self.scans, self.ratio):
+            self._since = None
+            return False
+        self.last = (int(counts[0]), int(counts[1]))
+        missing = self.last[1] - self.last[0]
+        if self._since is None or missing < self._missing:
+            # First seen behind, or catching up: the hold starts again.
+            self._since, self._missing = now, missing
+            return False
+        return now - self._since >= EARLY_STOP_HOLD_S
 
 
 async def _tell_watch(watch: Optional[RebuildWatch], name: str, *args: Any) -> Any:
@@ -741,6 +806,11 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
             played_from = clock()
             play_wall_s = plan.play_wall_s(rate)
             stopped_at_end = False
+            # Only a first pass with a slower one to follow, over the whole
+            # recording, may be stopped early.
+            early = (EarlyStop(scans, options.kept_up_ratio)
+                     if options.retry and number == 1 and stop_at_s is None
+                     and play_wall_s is None else None)
             total_min = max(bag_seconds / 60.0, 0.0)
             await report("{} (0 of {:.0f} min)".format(stage, total_min), lo)
             while True:
@@ -781,6 +851,26 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 await _tell_watch(watch, "attempt_progress", number, played)
                 await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
                              lo + (hi - lo) * min(fraction, 1.0))
+                left_s = (bag_seconds - played) / rate if bag_seconds > 0 else 0.0
+                if (early is not None and left_s >= EARLY_STOP_MIN_LEFT_S and early.update(
+                        await _tell_watch(watch, "attempt_counts", number), clock())):
+                    heard, expected = early.last
+                    if not options.early_stop:
+                        # Noted once, and the pass plays on.
+                        record["would_stop_early"] = {
+                            "poses": heard, "scans": expected, "played_s": round(played, 1)}
+                        early = None
+                        continue
+                    system.signal(procs["player"].pid, _sig("SIGINT"))
+                    if not await _wait(procs["player"], PLAYER_STOP_S):
+                        system.signal(procs["player"].pid, _sig("SIGKILL"))
+                        await _wait(procs["player"], 2.0)
+                    problem = ("the rebuild fell too far behind to keep up ({:,} poses for {:,} "
+                               "scans after {:.0f} min); stopped early".format(
+                                   heard, expected, played / 60.0))
+                    retry = True
+                    record["stopped_early"] = True
+                    break
             if (problem is None and not cut_here and not stopped_at_end
                     and procs["player"].returncode not in (0, None)):
                 problem = "ros2 bag play failed (exit {}; see {})".format(
@@ -1030,6 +1120,21 @@ def _nice_now() -> Optional[int]:
         return None
 
 
+def operator_stop_s(params: Optional[dict]) -> Optional[float]:
+    """The operator's "rebuild only up to here" (params["stop_at_s"], seconds into
+    the recording), or None. Refuses nonsense rather than guessing."""
+    value = (params or {}).get("stop_at_s")
+    if value is None:
+        return None
+    try:
+        stop = float(value)
+    except (TypeError, ValueError):
+        raise PipelineError("stop_at_s must be seconds into the recording, not {!r}".format(value)) from None
+    if not (math.isfinite(stop) and stop >= MIN_STOP_AT_S):
+        raise PipelineError("stop_at_s must be at least {:.0f} s into the recording".format(MIN_STOP_AT_S))
+    return round(stop, 1)
+
+
 async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: PipelineConfig,
                          report: Optional[ProgressFn] = None, *, fresh: bool = False,
                          system: Optional[System] = None, env: Optional[Dict[str, str]] = None,
@@ -1101,8 +1206,13 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
         check_window(span[1], window)
     fingerprint = _bag_fingerprint(bag_file)
     previous = sources.read_record(survey_dir, window)
+    stop_asked = operator_stop_s(params)
+    if stop_asked is not None and window is not None:
+        # stop_at_s counts from the recording's start, a window's scans from its own.
+        raise PipelineError("stop_at_s cannot be combined with a window")
     if (not fresh and previous and previous.get("finished_at") and not previous.get("disabled")
-            and previous.get("bag") == fingerprint):
+            and previous.get("bag") == fingerprint
+            and (previous.get("stopped_before") or {}).get("stop_at_s") == stop_asked):
         _log_line(survey_dir, "already done ({}): {}".format(previous.get("used"), previous.get("why")))
         await _tell_watch(watch, "finished", dict(previous))
         return _outcome(previous)
@@ -1144,6 +1254,27 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 await tell(STAGE_BREAK_CHECK, 0.0)
                 cut = await legs.live_break()
             stop_at_s: Optional[float] = None
+            if stop_asked is not None and (cut is None or stop_asked < float(cut["cut_s"])):
+                # THE OPERATOR'S STOP (2026-12-16): replay only the walk before
+                # this moment, e.g. just before the robot took the stairs to
+                # another storey -- the floor is mapped alone, and the stairs
+                # stay in the recording (and its own path) to place the floors.
+                # Not a break: nothing went wrong, so no break warning.
+                cut = None
+                if stop_asked < seconds:
+                    stop_at_s = stop_asked
+                    whole = scans
+                    scans = max(int(scans * max(stop_at_s - CUT_START_SLACK_S, 1.0) / seconds), 1)
+                    record["stopped_before"] = {"stop_at_s": stop_asked, "at": legs_check._mmss(stop_asked),
+                                                "whole_scans": whole,
+                                                "whole_seconds": round(seconds, 1)}
+                    record.update({"scans": scans, "bag_seconds": round(stop_at_s, 1)})
+                    seconds = stop_at_s
+                    _log_line(survey_dir, "rebuilding only the first {} of the survey, as asked "
+                              "({:,} of {:,} scans)".format(legs_check._mmss(stop_at_s), scans, whole))
+                else:
+                    record["stopped_before"] = {"stop_at_s": stop_asked, "at": legs_check._mmss(stop_asked),
+                                                "note": "after the recording's end: all of it"}
             if cut is not None and seconds > 0:
                 # THE BREAK: replay only what came before it. The expected
                 # scans leave out CUT_START_SLACK_S, which the player spends
@@ -1182,6 +1313,13 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                 if number == 2:
                     break
                 if slipped:
+                    if not options.retry:
+                        # A single pass: nothing follows to clear this map, and
+                        # set aside it would be deleted at the end (finish ->
+                        # discard_aside) while rebuild.json still says "used:
+                        # rebuild" -- the pipeline then fell back to the live
+                        # map without saying so, the whole replay wasted.
+                        break
                     # A slide in the rebuild: keep this attempt aside, try once more slower.
                     legs.stash(number)
                 elif attempt["kept_up"] or not attempt["retry"]:

@@ -165,6 +165,21 @@ def _rebuild(survey_dir: Path, params: dict, config: PipelineConfig, fresh: bool
     return outcome.record
 
 
+def _stop_at(text: str) -> float:
+    """--stop-at: seconds into the recording, as M:SS, H:MM:SS or plain seconds."""
+    import argparse
+    try:
+        parts = [float(part) for part in str(text).split(":")]
+    except ValueError:
+        raise argparse.ArgumentTypeError("give the time as M:SS or seconds, not %r" % (text,)) from None
+    if not 1 <= len(parts) <= 3 or any(part < 0 for part in parts):
+        raise argparse.ArgumentTypeError("give the time as M:SS or seconds, not %r" % (text,))
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
 def _params_from_dir(survey_dir: Path) -> dict:
     """The controller's survey.json, when it wrote one (StartSurveyParams fields)."""
     try:
@@ -296,6 +311,9 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--survey-id", help="default: survey.json's, else the directory's name")
     p.add_argument("--floor", type=int, help="floor index (default 0)")
     p.add_argument("--map-id", help="replace this map's floor (default: a new map)")
+    p.add_argument("--stop-at", type=_stop_at, metavar="M:SS",
+                   help="rebuild only the walk up to this time into the recording, e.g. just "
+                        "before the robot took the stairs to another storey (a new rebuild)")
     p.add_argument("--fresh", action="store_true",
                    help="redo everything, the rebuild too, ignoring the cached steps in pipeline/")
     p.add_argument("--no-rebuild", action="store_true",
@@ -321,6 +339,8 @@ def main(argv: Optional[list] = None) -> int:
     b.add_argument("survey_dir", type=Path)
     b.add_argument("--rate", type=float, help="ros2 bag play --rate (default SURVEY_REBUILD_RATE, 1.0)")
     b.add_argument("--fresh", action="store_true", help="rebuild even if it was done already")
+    b.add_argument("--stop-at", type=_stop_at, metavar="M:SS",
+                   help="rebuild only the walk up to this time into the recording")
     b.add_argument("--stop", action="store_true",
                    help="only stop what a rebuild of this survey left running")
     f = sub.add_parser("find-moving", help="search a kept survey again and replace the moved list")
@@ -367,7 +387,8 @@ def main(argv: Optional[list] = None) -> int:
         params.setdefault("survey_id", survey_dir.name)
         params.setdefault("name", survey_dir.name)
         for key, value in (("survey_id", args.survey_id), ("name", args.name),
-                           ("floor_index", args.floor), ("map_id", args.map_id)):
+                           ("floor_index", args.floor), ("map_id", args.map_id),
+                           ("stop_at_s", args.stop_at)):
             if value is not None:
                 params[key] = value
         if not args.no_rebuild and not args.source and config.rebuild.enabled:
@@ -394,6 +415,8 @@ def main(argv: Optional[list] = None) -> int:
             config = replace(config, rebuild=replace(config.rebuild, enabled=True))
         params = _params_from_dir(survey_dir)
         params.setdefault("survey_id", survey_dir.name)
+        if args.stop_at is not None:
+            params["stop_at_s"] = args.stop_at
         record = _rebuild(survey_dir, params, config, args.fresh)
         print(json.dumps(record, indent=2, default=str))
         return 0 if record.get("used") == "rebuild" else 1

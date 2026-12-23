@@ -267,6 +267,30 @@ def test_the_pipeline_uses_the_rebuilds_own_comparison(tmp_path):
     assert warning.startswith("The rebuilt map's path and the robot's legs disagree")
 
 
+def test_a_rebuild_that_kept_up_needs_no_live_map(tmp_path):
+    # Stop & save with no live map.pcd (FAST-LIO2 dead at /map_save) goes on
+    # to processing (survey_controller NO_LIVE_MAP): the pipeline's inputs
+    # must then come from the rebuild without looking for the live map.
+    sdir = write_survey(tmp_path)
+    out = sources.rebuild_dir(sdir)
+    out.mkdir(parents=True, exist_ok=True)
+    write_pcd(out / "map.pcd", np.zeros((10, 3)))
+    poses = lio_poses()
+    odom = out / "odometry"
+    odom.mkdir()
+    write_mcap(odom / "odometry_0.mcap", [("/Odometry", "nav_msgs/msg/Odometry", s + 1, odometry_cdr(s, p, q))
+                                          for s, p, q in poses])
+    write_metadata(odom, {"/Odometry": len(poses)})
+    sources.write_record(sdir, {"used": "rebuild", "map": "map.pcd", "odometry": "odometry", "why": "kept up"})
+    (sdir / "map.pcd").unlink()
+    inputs = pipeline.Inputs(sdir)
+    assert inputs.source == "rebuild" and inputs.map_file == out / "map.pcd"
+    # ... and with no rebuild to use, the error names the live map (the recording is kept)
+    sources.write_record(sdir, {"used": "live", "why": "the rebuild could not keep up"})
+    with pytest.raises(Exception, match="map_save"):
+        pipeline.Inputs(sdir)
+
+
 # --------------------------------------------------------------------------
 # as the rebuild's acceptance test
 # --------------------------------------------------------------------------
@@ -341,6 +365,30 @@ def test_when_both_slide_the_lesser_is_used_with_a_warning(tmp_path):
     assert restored.flagged_s == first["legs"]["flagged_s"]
     assert record["legs"]["file"] == "legs-1.json"
     assert outcome.warning.startswith("The rebuilt map's path and the robot's legs disagree")
+
+
+def test_a_single_pass_that_slides_keeps_its_map(tmp_path):
+    # RebuildOptions.retry False (the survey chose one pass, 0.0.63): the
+    # attempt used to be set aside for a second pass that never ran, then
+    # deleted, with rebuild.json still saying "used: rebuild".
+    sdir = write_survey(tmp_path)
+    system = PathSystem([lio_poses(slide)])
+    outcome, _ = _rebuild(sdir, _config(tmp_path, retry=False), system)
+    record = _record(sdir)
+    assert len(record["attempts"]) == 1
+    assert outcome.used == "rebuild" and record["used_attempt"] == 1
+    assert sources.rebuilt_odometry_file(sdir).is_file()            # where the pipeline reads it
+    assert (sources.rebuild_dir(sdir) / sources.REBUILD_MAP).is_file()
+    assert outcome.warning.startswith("The rebuilt map's path and the robot's legs disagree")
+
+
+def test_the_rebuild_itself_needs_no_live_map(tmp_path):
+    sdir = write_survey(tmp_path)
+    (sdir / "map.pcd").unlink()                    # FAST-LIO2 saved nothing at Stop & save
+    outcome, _ = _rebuild(sdir, _config(tmp_path), PathSystem([lio_poses()]))
+    assert outcome.used == "rebuild" and _record(sdir)["used_attempt"] == 1
+    inputs = pipeline.Inputs(sdir)
+    assert inputs.source == "rebuild" and inputs.map_file.is_file()
 
 
 def test_turned_off_the_first_attempt_that_kept_up_is_used(tmp_path):

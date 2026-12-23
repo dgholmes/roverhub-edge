@@ -37,6 +37,7 @@ On the edge device, once:
    | `SURVEY_REBUILD_DOMAIN_ID` | 78 | The rebuild's own ROS domain. Not 77: the hand replays use that one |
    | `SURVEY_REBUILD_KEPT_UP` | 0.99 | Poses per lidar scan the rebuild must reach to be used |
    | `SURVEY_REBUILD_TIMEOUT_FACTOR` / `_MARGIN_S` | 1.5 / 180 | One attempt may take factor × the survey's length ÷ rate, plus the margin |
+   | `SURVEY_REBUILD_EARLY_STOP` | false | Stop a first rebuild pass that can no longer keep up and start the half-rate pass at once ("Stopping a pass early" below). `false` only notes in `rebuild.json` when it would have stopped. Not run on a robot yet |
    | `SURVEY_LEGS_CHECK` | true | Check each rebuilt path against the robot's leg odometry ("Checked against the legs" below). `false` uses the first rebuild that kept up |
    | `SURVEY_REBUILD_PREVIEW` | true | Show the map being rebuilt, and its poses for the scans played, on the Survey page ("Watching the rebuild" below). `false` turns the preview map off |
 
@@ -280,6 +281,32 @@ Measured on rover-jetson 2026-11-19: 13,549 poses for 13,554 scans at rate
 
 The live `map.pcd` is never changed: it stays as the fallback and the
 reference.
+
+**Stopping a pass early** *(added 2026-12-22; checked with fakes, not run on
+a robot; off by default).* A first pass that has already missed more scans
+than the whole recording may miss cannot keep up, yet it used to play to its
+end before the half-rate pass started. With `SURVEY_REBUILD_EARLY_STOP=1` it
+is stopped and the slower pass starts at once, when all of these hold:
+
+- it is the first of two passes over the whole recording (never a single
+  pass, the second pass, a window or a cut);
+- the Survey page's live count (poses for the scans played, "Watching the
+  rebuild") is judged and fresh, and more than twice the allowed scans are
+  missing (at 99 % of 36,000 scans: more than 720);
+- that has held for 30 s without the gap shrinking;
+- at least 5 minutes of playing are left.
+
+`rebuild.json` marks such a pass `stopped_early`. The live count is not the
+count a pass is judged on at its end (the preview child's poses, not the
+recorder's; play time × the average scan rate, not the scans published), and
+the two have not been compared on a robot. So with the switch off, which is
+the default, nothing is stopped: the pass's entry in `rebuild.json` gets
+`would_stop_early` (`poses`, `scans`, `played_s`) the first time the rule
+would have fired. Compare that with the pass's final `ratio` over a few real
+surveys before turning the switch on: every noted pass should end below
+`kept_up_ratio`. With `SURVEY_REBUILD_PREVIEW=false`, or a rebuild run by
+hand, there is no live count and neither happens. `SURVEY_REBUILD_KEPT_UP`
+is unchanged.
 
 **Choosing the rebuild's speed (schema 0.0.63).** The start form's
 **Rebuild speed** has three choices:

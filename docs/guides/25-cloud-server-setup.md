@@ -486,7 +486,8 @@ tail -f /root/deploy-1.log
 What it does, in order (the log's `==` lines): checks the server; checks out the four
 repos; builds the console in a Node container; renders `mediamtx.yml` and
 `turnserver.conf` from `cloud.env`; `docker compose up` (Caddy, Mosquitto, the backend,
-MediaMTX, coturn, all `restart: unless-stopped`); then a smoke test. 2026-12-11:
+MediaMTX, coturn, the two voice containers `tts-ko` and `tts-en`, all
+`restart: unless-stopped`); then a smoke test. 2026-12-11:
 `smoke: 16 passed, 0 failed`. Caddy fetched both Let's Encrypt certificates within a minute.
 
 Then, **from a PC outside the server** (the office PC, Git Bash, in the root repo):
@@ -691,7 +692,8 @@ C="docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file
 
 | What | Command |
 |---|---|
-| Services running | `$C ps` (backend, caddy, coturn, mediamtx, mosquitto all `Up`) |
+| Services running | `$C ps` (backend, caddy, coturn, mediamtx, mosquitto all `Up`; tts-ko, tts-en `Up (healthy)`) |
+| Voices | `$C exec -T backend python -c "from control.tts import available_engine; print(available_engine())"` prints `melotts+kokoro` |
 | Backend log | `$C logs --tail 100 -f backend` (also `caddy`, `mosquitto`, `mediamtx`, `coturn`) |
 | Restart one service | `$C restart backend` |
 | Data disk space | `df -h /opt/roverhub/data` |
@@ -726,6 +728,18 @@ On an empty server (no copied data), the first owner is created the same way wit
 `create-owner <username> --name '<Full Name>'`. Run it yourself with `ssh -t`, so the
 password prompt is in your own terminal and the password never passes through a chat or
 a log. Everyone else is added from Org › Team.
+
+### 12.3a Voices and memory
+
+Spoken announcements need the two voice containers (added 2026-12-17; until then the server had
+none, and every announcement failed with "nothing can speak"). They are the largest processes on the
+server, about 2.8 GB (Korean) and 2.1 GB (English) once used, against 8 GB of RAM with the backend
+already at about 2.3 GB. So the server has an 8 GB swap file (`/swapfile`, in `/etc/fstab`,
+`vm.swappiness=10` in `/etc/sysctl.d/99-roverhub-swap.conf`), and each voice has a `mem_limit` so an
+out-of-memory kill lands on a voice, not on the broker or the backend. The first start after a
+rebuild downloads the model weights from Hugging Face (kept in the `tts_cache` volume afterwards); the
+backend does not wait for it. If a voice is down, announcements in that language fail with an error
+naming it, and nothing else is affected. Resizing the server to 16 GB would remove the need for swap.
 
 ### 12.4 Reboot
 
