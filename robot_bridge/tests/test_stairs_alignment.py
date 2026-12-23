@@ -732,6 +732,43 @@ def test_no_look_distance_down_with_no_detector_or_with_the_look_pose_off():
     assert StairsAligner(link=Link(None), free_space=free_space).look_goal_m(down, space) is None
 
 
+def test_a_kept_target_is_not_detected_again_after_each_move():
+    """2026-12-13 journal: every detection from the standoff (0.55 m, inside
+    the lidar's 1.4 m blind patch) ran to its timeout, 4-5 s a try, and with
+    the look pose's target kept its answer was only logged."""
+    plan, prior, space = _pict_landing()
+    robot = Robot(_arrival())
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.06))
+    res = _run(StairsAligner(link=link, in_thread=False), prior, space, robot)
+    assert res.seen_from == "look pose"
+    assert len(link.calls) == 2, link.calls               # on arrival, at the look pose; none after
+    assert not [d for d in link.calls if d < 0.85]
+
+
+def test_a_target_not_kept_is_still_detected_again_after_a_move():
+    plan = pict()
+    prior = plan_flights(plan)[0][1]
+    h = prior.face_heading
+    robot = Robot((prior.edge_xy[0] - 1.15 * math.cos(h), prior.edge_xy[1] - 1.15 * math.sin(h), h + 0.05))
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.04))
+    _align(StairsAligner(link=link, in_thread=False, look=False), plan, robot)
+    assert len(link.calls) >= 2 and link.calls[-1] < 0.85  # no look pose: the standoff is asked
+
+
+def test_the_detect_timeout_covers_the_confirmations_measured():
+    from stairs_alignment import DETECT_TIMEOUT_S
+    assert DETECT_TIMEOUT_S >= 4.0      # 2026-12-13: confirming took ~3 s on the Jetson
+
+
+def test_the_detect_loop_does_not_sleep_after_the_confirming_frame():
+    import nav_relay_process as relay
+    hz = relay.STAIR_DETECT_HZ
+    assert relay.detect_frame_pause(done=True, started=10.0, now=10.05, deadline=14.0) == 0.0
+    assert relay.detect_frame_pause(done=False, started=10.0, now=10.05, deadline=14.0) == pytest.approx(1 / hz - 0.05)
+    assert relay.detect_frame_pause(done=False, started=10.0, now=10.05, deadline=10.1) == pytest.approx(0.05)
+    assert relay.detect_frame_pause(done=False, started=10.0, now=11.0, deadline=14.0) == 0.0
+
+
 def test_confirmed_on_arrival_at_the_look_distance_is_kept_and_never_steps_back():
     """The robot arrives at the align goal ~1.15 m out (Nav2 stops short of
     1.0), the detector confirms there, and that target stands: a differing

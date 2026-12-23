@@ -128,6 +128,9 @@ Pose = Tuple[float, float, float]
 Polygon = List[Tuple[float, float]]
 
 MAX_ITERATIONS = 3
+# Not shortened (looked at 2026-12-22): on 2026-12-13 the detections that
+# CONFIRMED flight 1 took about 3 s each on rover-jetson (16:08:25, 16:18:12,
+# 16:49:43), so a 3 s limit would turn hits into misses.
 DETECT_TIMEOUT_S = 4.0
 # Going down, detect from at least this far back from the top edge.
 DETECT_DOWN_FROM_M = 1.5
@@ -1558,18 +1561,19 @@ class StairsAligner:
                     space = blocked_space(space, at, move, getattr(short, "turn_sign", 0.0), far_side)
                 logger.warning("stairs alignment: %s try %d ended short (%s) -- re-planning from where the robot "
                                "stands", prior.label, decision.iteration, short)
-            if detect:
+            if detect and not kept:
+                # A KEPT target is not detected again (2026-12-22): it stands
+                # whatever a nearer look says (THE LOOK POSE), so the answer
+                # was only ever logged -- and from the standoff, inside the
+                # lidar's blind patch, there was usually none: each try stood
+                # for the whole detect timeout (2026-12-13: 4-5 s a try).
+                # What goes with it: the "detector disagrees with the map"
+                # refusal after a move. A kept target passed that check where
+                # it was confirmed, at the look distance.
                 det, disagree = await self.detect(prior)
                 if disagree is not None:
                     raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
-                if det is not None and kept:
-                    # the look pose's target stands (THE LOOK POSE): log how this one differs
-                    near, near_source = self._target(prior, det)
-                    logger.info("stairs alignment: %s try %d: %s sees the edge %.2f m and %.1f deg from the look "
-                                "pose's target -- kept", prior.label, decision.iteration, near_source,
-                                math.hypot(near.x - target.x, near.y - target.y),
-                                math.degrees(abs(_wrap(near.heading_rad - target.heading_rad))))
-                elif det is not None:
+                if det is not None:
                     target, source = self._target(prior, det)
                     seen_from = f"line-up try {decision.iteration}"
                     space, far_side = self._placed(prior, det, space, far_side)

@@ -1700,6 +1700,16 @@ def _stair_carry(pose, src, dst) -> "tuple[float, float, float]":
     return dst[0] + c2 * fx - s2 * fy, dst[1] + s2 * fx + c2 * fy, math.atan2(math.sin(h), math.cos(h))
 
 
+def detect_frame_pause(done: bool, started: float, now: float, deadline: float) -> float:
+    """How long the detect loop sleeps after a frame: the rest of the
+    1 / STAIR_DETECT_HZ period, never past the deadline -- and nothing once
+    the session is done. Until 2026-12-22 the confirming frame was followed
+    by the whole pause before the answer went out: 0.5 s on every detection."""
+    if done:
+        return 0.0
+    return max(0.0, min(1.0 / STAIR_DETECT_HZ - (now - started), deadline - now))
+
+
 class StairSession:
     """One detect_stairs request: frames in, an answer out. Pure (numpy and
     stair_detector, imported lazily); the ROS half feeds it.
@@ -5869,8 +5879,8 @@ def main() -> int:
                 else:
                     time.sleep(0.05)
                     continue
-                pause = 1.0 / STAIR_DETECT_HZ - (time.monotonic() - started)
-                time.sleep(max(0.0, min(pause, session.deadline - time.monotonic())))
+                now = time.monotonic()
+                time.sleep(detect_frame_pause(session.done(now), started, now, session.deadline))
             if session.frames:
                 _note(f"detect_stairs {rid}: {session.summary()}")
             _emit(session.result_line(time.monotonic()))
